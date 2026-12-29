@@ -71,9 +71,12 @@ server redraw as a full-height cliff every two seconds.
 **Only animate the list when it changes shape.** `commit()` compares row identities. A
 refresh that merely moved a number must not animate, or the list shimmers while you read it.
 
-**Health is checked once per port, not per scan.** Results live in `healthByPort` across
-scans; re-probing every cycle rewrote the list continuously. Probing also runs off the scan
-cycle — awaiting it made a scan outlast the poll interval whenever a few servers were wedged.
+**Health is checked at most once a minute per port, not per scan.** Results live in
+`healthByPort` across scans; re-probing every cycle rewrote the list continuously. A port
+that turns out not to speak HTTP isn't probed again until its pids change, except for Docker,
+whose pid outlives the container: each probe of a Gradle daemon makes it log failed
+handshakes. Probing also runs off the scan cycle — awaiting it made a scan outlast the poll
+interval whenever a few servers were wedged.
 
 **No `confirmationDialog` from the panel.** It's a separate window, so presenting it takes
 key focus and dismisses the panel underneath. Confirmations are an in-panel footer bar.

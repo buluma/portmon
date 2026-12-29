@@ -129,7 +129,8 @@ final class ServerStore {
     ///
     /// A scan produces entries with no health, so without this the probe would run
     /// again every cycle — which is exactly what made the list flicker. A port is
-    /// checked when it first appears, periodically, and on explicit refresh.
+    /// checked when it first appears, periodically, and on explicit refresh. See
+    /// `needsHealthCheck` for the ports that are left alone after the first check.
     @ObservationIgnored private var probeInFlight = false
     @ObservationIgnored private var healthByPort: [Int: HealthReport] = [:]
 
@@ -398,9 +399,9 @@ final class ServerStore {
         // continuously.
         guard healthProbeEnabled, !probeInFlight else { return }
 
+        let now = Date()
         let unchecked = enriched.filter {
-            let checkedAt = healthByPort[$0.port]?.checkedAt ?? .distantPast
-            return Date().timeIntervalSince(checkedAt) >= 60 && $0.kind != .system && $0.kind != .database
+            Self.needsHealthCheck($0, report: healthByPort[$0.port], now: now)
         }
 
         guard !unchecked.isEmpty else { return }
@@ -411,6 +412,18 @@ final class ServerStore {
             await self.probe(ports: unchecked.map(\.port))
             self.probeInFlight = false
         }
+    }
+
+    /// Whether the automatic poll should probe this port now.
+    ///
+    /// A non-HTTP answer is final for as long as the process lives: `applyScan` drops the
+    /// report when the pids change. Asking again only makes the server log another failed
+    /// handshake, which is what Gradle daemons did every minute. Containers are the
+    /// exception, because Docker's process holds the port whichever container is behind it.
+    static func needsHealthCheck(_ entry: ServerEntry, report: HealthReport?, now: Date) -> Bool {
+        guard entry.kind != .system, entry.kind != .database else { return false }
+        if report?.state == .nonHTTP, entry.kind != .docker { return false }
+        return now.timeIntervalSince(report?.checkedAt ?? .distantPast) >= 60
     }
 
     /// Re-checks a single port on demand — used when a row is expanded, so the card
