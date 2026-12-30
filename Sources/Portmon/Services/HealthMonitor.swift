@@ -13,22 +13,29 @@ private struct ListenerIdentity: Equatable {
     let port: Int
     let pids: Set<Int32>
     let containerIDs: Set<String>
+    let database: Bool
 }
 
 /// Reconcile and accept results on the store's actor so a scan cannot change
 /// ownership between checking a result and publishing it.
 @MainActor
 final class HealthMonitor {
-    private let probe: @Sendable ([Int]) async -> [Int: HealthReport]
+    private struct Request: Equatable {
+        let token = UUID()
+        let manual: Bool
+    }
+
+    private let probe: (@Sendable (Int) async -> HealthReport)?
     private var listeners: [Int: ListenerIdentity] = [:]
     private var reports: [Int: HealthReport] = [:]
-    private var pending: [Int: UUID] = [:]
+    private var pending: [Int: Request] = [:]
 
+    // Eight keeps a full list quick without opening thirty sockets to hung servers.
     // Superseded requests still occupy sockets until their network work finishes.
     private var availableSlots = 8
     private var waiting: [CheckedContinuation<Void, Never>] = []
 
-    init(probe: @escaping @Sendable ([Int]) async -> [Int: HealthReport] = { await HealthProbe.probe(ports: $0) }) {
+    init(probe: (@Sendable (Int) async -> HealthReport)? = nil) {
         self.probe = probe
     }
 
@@ -45,11 +52,25 @@ final class HealthMonitor {
         reports.removeAll()
     }
 
+    // Match the image basename exactly so postgres-exporter and redis-commander
+    // remain eligible for HTTP, even with a registry, tag or digest.
+    private static let databaseImages: Set<String> = [
+        "postgres", "mysql", "mariadb", "mongo", "redis", "memcached",
+        "elasticsearch", "clickhouse-server", "influxdb", "cockroach", "surrealdb"
+    ]
+
+    private static func isDatabaseContainer(_ entry: ServerEntry) -> Bool {
+        guard let image = entry.container?.image,
+              let name = image.split(separator: "/").last?.prefix(while: { $0 != ":" && $0 != "@" })
+        else { return false }
+        return databaseImages.contains(name.lowercased())
+    }
+
     /// A non-HTTP answer is final for the lifetime of the listener. Asking again
     /// makes Gradle log failed handshakes. Docker can change what it forwards
     /// even when container metadata is unavailable.
     static func needsHealthCheck(_ entry: ServerEntry, report: HealthReport?, now: Date, manual: Bool = false) -> Bool {
-        guard entry.kind != .system, entry.kind != .database else { return false }
+        guard entry.kind != .system, entry.kind != .database, !isDatabaseContainer(entry) else { return false }
         if manual { return true }
         if report?.state == .nonHTTP, entry.kind != .docker, entry.command.lowercased() != "com.docker.backend" {
             return false
@@ -62,20 +83,34 @@ final class HealthMonitor {
         _ entries: [ServerEntry],
         reason: RefreshReason,
         enabled: Bool = true,
+        isIgnored: @escaping @MainActor (ServerEntry) -> Bool = { _ in false },
         onChange: @escaping @MainActor () -> Void
     ) -> Task<Void, Never>? {
         let grouped = Dictionary(grouping: entries, by: \.port)
         var current: [Int: ListenerIdentity] = [:]
         for (port, rows) in grouped {
-            current[port] = ListenerIdentity(
-                port: port,
-                pids: Set(rows.flatMap(\.pids)),
-                containerIDs: Set(rows.compactMap { $0.container?.id })
-            )
+            let pids = Set(rows.flatMap(\.pids))
+            let ids = Set(rows.compactMap { $0.container?.id })
+            let previous = listeners[port]
+            // A failed docker ps leaves the backend listening with no metadata.
+            // Keep its last known identity until Docker confirms a replacement.
+            if let previous, previous.pids == pids, ids.isEmpty,
+               rows.contains(where: { $0.command.lowercased() == "com.docker.backend" }) {
+                current[port] = previous
+            } else {
+                current[port] = ListenerIdentity(
+                    port: port, pids: pids, containerIDs: ids,
+                    database: rows.contains(where: Self.isDatabaseContainer)
+                )
+            }
         }
-        for (port, identity) in listeners where current[port] != identity {
-            reports[port] = nil
-            pending[port] = nil
+        for (port, identity) in listeners {
+            let next = current[port]
+            if next?.pids != identity.pids || next?.database == true ||
+                (!identity.containerIDs.isEmpty && next?.containerIDs != identity.containerIDs) {
+                reports[port] = nil
+                pending[port] = nil
+            }
         }
         listeners = current
         guard enabled else {
@@ -86,50 +121,67 @@ final class HealthMonitor {
         let now = Date()
         let manual = reason == .manual
         let ports = grouped.compactMap { port, rows -> Int? in
-            guard manual || pending[port] == nil else { return nil }
-            return rows.contains {
+            let visible = rows.filter { !isIgnored($0) }
+            guard !visible.isEmpty, current[port]?.database != true else {
+                pending[port] = nil
+                return nil
+            }
+            if let request = pending[port], !manual || request.manual { return nil }
+            return visible.contains {
                 Self.needsHealthCheck($0, report: reports[port], now: now, manual: manual)
             } ? port : nil
         }
         guard !ports.isEmpty else { return nil }
 
-        // A manual refresh can supersede an older request for the same listener.
-        // Removing a port also retires its token, even if it comes back unchanged.
-        let token = UUID()
-        for port in ports { pending[port] = token }
+        // Manual checks supersede polls. Repeated Refresh reuses a running manual
+        // check so the slowest listener cannot starve updates to the whole list.
+        let request = Request(manual: manual)
+        for port in ports { pending[port] = request }
         return Task { [weak self] in
             guard let self else { return }
-            var results: [Int: HealthReport] = [:]
-            var remaining = ports.sorted()[...]
-            while !remaining.isEmpty {
-                while availableSlots == 0 {
-                    await withCheckedContinuation { waiting.append($0) }
+            let check = probe ?? HealthProbe().probe
+            await withTaskGroup(of: Void.self) { group in
+                for port in ports.sorted() {
+                    group.addTask {
+                        await self.checkPort(port, request: request, probe: check) {
+                            grouped[port]?.allSatisfy { isIgnored($0) } == true
+                        }
+                    }
                 }
-
-                // Recheck ownership after waiting so superseded work never hits the wire.
-                let batch = remaining.prefix(availableSlots)
-                remaining = remaining.dropFirst(batch.count)
-                let active = batch.filter { pending[$0] == token }
-                guard !active.isEmpty else { continue }
-
-                availableSlots -= active.count
-                let batchResults = await probe(active)
-                results.merge(batchResults) { _, report in report }
-                availableSlots += active.count
-                for waiter in waiting { waiter.resume() }
-                waiting.removeAll()
             }
 
             // Publish once per refresh. Each store commit also samples the CPU trace.
             var changed = false
-            for port in ports where pending[port] == token {
+            for port in ports where pending[port] == request {
                 pending[port] = nil
-                if let report = results[port], !Task.isCancelled {
-                    reports[port] = report
-                    changed = true
-                }
+                changed = true
             }
-            if changed { onChange() }
+            if changed && !Task.isCancelled { onChange() }
         }
+    }
+
+    private func checkPort(
+        _ port: Int,
+        request: Request,
+        probe: @Sendable (Int) async -> HealthReport,
+        isIgnored: @MainActor () -> Bool
+    ) async {
+        while availableSlots == 0 {
+            await withCheckedContinuation { waiting.append($0) }
+        }
+        defer {
+            if !waiting.isEmpty { waiting.removeFirst().resume() }
+        }
+        guard pending[port] == request, !Task.isCancelled else { return }
+        // Ignore rules can change while a port waits behind slower listeners.
+        if isIgnored() {
+            pending[port] = nil
+            return
+        }
+        availableSlots -= 1
+        let report = await probe(port)
+        availableSlots += 1
+        guard pending[port] == request, !Task.isCancelled else { return }
+        reports[port] = report
     }
 }

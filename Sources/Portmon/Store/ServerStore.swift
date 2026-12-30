@@ -386,7 +386,7 @@ final class ServerStore {
         // Awaiting probes here made scans outlast the 2s poll for wedged servers.
         let checkReason = manualCheckPending ? RefreshReason.manual : reason
         manualCheckPending = false
-        healthMonitor.update(enriched, reason: checkReason, enabled: healthProbeEnabled) { [weak self] in
+        healthMonitor.update(enriched, reason: checkReason, enabled: healthProbeEnabled, isIgnored: isIgnored) { [weak self] in
             guard let self else { return }
             var updated = entries
             applyHealth(to: &updated)

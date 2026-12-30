@@ -221,6 +221,15 @@ struct DetailCard: View {
         VStack(alignment: .leading, spacing: Theme.Space.tight) {
             statusLine(health)
 
+            if let checkedAt = health.checkedAt {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    Text("Checked \(Format.uptime(context.date.timeIntervalSince(checkedAt))) ago")
+                        .font(Theme.Typography.meta)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             if health.state == .healthy, let title = health.pageTitle {
                 Text("“\(title)”")
                     .font(Theme.Typography.meta)

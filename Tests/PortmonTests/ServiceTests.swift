@@ -5,35 +5,49 @@ import Darwin
 @testable import PortmonApp
 
 private actor ProbeGate {
-    private var continuation: CheckedContinuation<Void, Never>?
+    private var continuations: [CheckedContinuation<Void, Never>] = []
+    private let limit: Int
+
+    init(blocking limit: Int = 1) { self.limit = limit }
     private var calls = 0
 
     func run(_ port: Int) async -> HealthReport {
         calls += 1
-        if calls == 1 {
-            await withCheckedContinuation { continuation = $0 }
+        if calls <= limit {
+            await withCheckedContinuation { continuations.append($0) }
             return HealthReport(state: .hung)
         }
         return HealthReport(state: .healthy)
     }
 
-    func started() -> Bool { continuation != nil }
-    func release() { continuation?.resume(); continuation = nil }
+    func started() -> Bool { continuations.count == limit }
+    func release() {
+        for continuation in continuations { continuation.resume() }
+        continuations.removeAll()
+    }
     func count() -> Int { calls }
 }
 
 @MainActor
 final class HealthMonitorOrderingTests: XCTestCase {
     func testLargeRefreshPublishesOnceAfterAllBatches() async {
-        let monitor = HealthMonitor { ports in
-            XCTAssertLessThanOrEqual(ports.count, 8)
-            return Dictionary(uniqueKeysWithValues: ports.map { ($0, HealthReport(state: .healthy)) })
+        let gate = ProbeGate(blocking: 8)
+        let monitor = HealthMonitor { port in
+            _ = await gate.run(port)
+            return HealthReport(state: .healthy)
         }
         let entries = (3000..<3017).map {
             ServerEntry(port: $0, pids: [42], command: "node", user: "test", addresses: ["127.0.0.1"])
         }
         var publications = 0
         let task = monitor.update(entries, reason: .poll) { publications += 1 }
+        for _ in 0..<1000 {
+            if await gate.started() { break }
+            try? await Task.sleep(for: .milliseconds(1))
+        }
+        let active = await gate.count()
+        XCTAssertEqual(active, 8)
+        await gate.release()
         await task?.value
         XCTAssertEqual(publications, 1)
         for entry in entries {
@@ -42,11 +56,8 @@ final class HealthMonitorOrderingTests: XCTestCase {
     }
 
     func testOverlappingRefreshesShareEightProbeSlots() async throws {
-        let gate = ProbeGate()
-        let monitor = HealthMonitor { ports in
-            let report = await gate.run(ports[0])
-            return Dictionary(uniqueKeysWithValues: ports.map { ($0, report) })
-        }
+        let gate = ProbeGate(blocking: 8)
+        let monitor = HealthMonitor { await gate.run($0) }
         let entries = (3000..<3008).map {
             ServerEntry(port: $0, pids: [42], command: "node", user: "test", addresses: ["127.0.0.1"])
         }
@@ -57,27 +68,47 @@ final class HealthMonitorOrderingTests: XCTestCase {
         }
         let started = await gate.started()
         XCTAssertTrue(started)
-        let superseded = monitor.update(entries, reason: .manual) {}
-        let last = monitor.update(entries, reason: .manual) {}
+        let manual = monitor.update(entries, reason: .manual) {}
+        XCTAssertNil(monitor.update(entries, reason: .manual) {})
         try await Task.sleep(for: .milliseconds(50))
         let blocked = await gate.count()
-        XCTAssertEqual(blocked, 1)
+        XCTAssertEqual(blocked, 8)
         await gate.release()
         await first?.value
-        await superseded?.value
-        await last?.value
+        await manual?.value
         let calls = await gate.count()
-        XCTAssertEqual(calls, 2)
+        XCTAssertEqual(calls, 16)
         for entry in entries {
             XCTAssertEqual(monitor.report(for: entry.port)?.state, .healthy)
         }
     }
 
+    func testSlowPortDoesNotBlockNinthPortOrRestartManualRefresh() async throws {
+        let gate = ProbeGate()
+        let monitor = HealthMonitor { port in
+            port == 3000 ? await gate.run(port) : HealthReport(state: .healthy, checkedAt: Date())
+        }
+        let entries = (3000...3008).map {
+            ServerEntry(port: $0, pids: [42], command: "node", user: "test", addresses: ["127.0.0.1"])
+        }
+        var publications = 0
+        let first = monitor.update(entries, reason: .manual) { publications += 1 }
+        for _ in 0..<500 {
+            if await gate.started(), monitor.report(for: 3008) != nil { break }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        XCTAssertEqual(monitor.report(for: 3008)?.state, .healthy)
+        XCTAssertEqual(publications, 0)
+        XCTAssertNil(monitor.update(entries, reason: .manual) {})
+        await gate.release()
+        await first?.value
+        XCTAssertEqual(publications, 1)
+        XCTAssertEqual(monitor.report(for: 3000)?.state, .hung)
+    }
+
     func testInvalidationWhileProbeIsRunningDoesNotRestoreStaleCache() async {
         let gate = ProbeGate()
-        let monitor = HealthMonitor { ports in
-            [3000: await gate.run(ports[0])]
-        }
+        let monitor = HealthMonitor { await gate.run($0) }
         let entries = [ServerEntry(port: 3000, pids: [42], command: "node", user: "test", addresses: ["127.0.0.1"])]
         let first = monitor.update(entries, reason: .poll) {}
         for _ in 0..<1000 {
@@ -112,9 +143,7 @@ final class HealthCheckScheduleTests: XCTestCase {
 
     func testRescanPreservesNonHTTPAndManualRefreshBypassesCache() async {
         let listener = entry()
-        let monitor = HealthMonitor { ports in
-            [ports[0]: HealthReport(state: .nonHTTP, checkedAt: Date())]
-        }
+        let monitor = HealthMonitor { _ in HealthReport(state: .nonHTTP, checkedAt: Date()) }
         await monitor.update([listener], reason: .poll) {}?.value
         XCTAssertNil(monitor.update([listener], reason: .rescan) {})
         XCTAssertEqual(monitor.report(for: listener.port)?.state, .nonHTTP)
@@ -127,9 +156,7 @@ final class HealthCheckScheduleTests: XCTestCase {
     }
 
     func testDisablingChecksClearsReportsAndForcesFreshReadingOnEnable() async {
-        let monitor = HealthMonitor { ports in
-            [ports[0]: HealthReport(state: .hung, checkedAt: Date())]
-        }
+        let monitor = HealthMonitor { _ in HealthReport(state: .hung, checkedAt: Date()) }
         await monitor.update([entry()], reason: .poll) {}?.value
         XCTAssertEqual(monitor.report(for: 55418)?.state, .hung)
         XCTAssertNil(monitor.update([entry()], reason: .manual, enabled: false) {})
@@ -140,9 +167,7 @@ final class HealthCheckScheduleTests: XCTestCase {
     }
 
     func testRemovedListenerCannotPublishAnOutstandingResult() async {
-        let monitor = HealthMonitor { ports in
-            [ports[0]: HealthReport(state: .hung, checkedAt: Date())]
-        }
+        let monitor = HealthMonitor { _ in HealthReport(state: .hung, checkedAt: Date()) }
         let pending = monitor.update([entry()], reason: .poll) {
             XCTFail("Removed listener published a result")
         }
@@ -155,9 +180,9 @@ final class HealthCheckScheduleTests: XCTestCase {
     func testSharedPortTracksTheWholePIDSetAcrossScans() async {
         let first = entry()
         let second = ServerEntry(port: first.port, pids: [43], command: "java", user: "test", addresses: ["::1"])
-        let monitor = HealthMonitor { ports in
-            XCTAssertEqual(ports, [55418])
-            return [55418: HealthReport(state: .nonHTTP, checkedAt: Date())]
+        let monitor = HealthMonitor { port in
+            XCTAssertEqual(port, 55418)
+            return HealthReport(state: .nonHTTP, checkedAt: Date())
         }
         await monitor.update([first, second], reason: .poll) {}?.value
         XCTAssertNil(monitor.update([second, first], reason: .rescan) {})
@@ -174,6 +199,33 @@ final class HealthCheckScheduleTests: XCTestCase {
         await returned?.value
     }
 
+    func testDatabaseImagesAreExcludedEvenOnManualRefresh() {
+        for image in ["postgres:16", "registry:5000/library/mysql@sha256:abc", "redis:alpine", "mongo"] {
+            let database = entry(command: "com.docker.backend", container: DockerContainer(
+                id: "db", name: "db", image: image, composeProject: nil, composeService: nil,
+                workingDirectory: nil, hostPort: 55418, containerPort: nil
+            ))
+            XCTAssertFalse(HealthMonitor.needsHealthCheck(database, report: nil, now: now), image)
+            XCTAssertFalse(HealthMonitor.needsHealthCheck(database, report: report(.nonHTTP, age: 60), now: now, manual: true), image)
+        }
+    }
+
+    func testDatabaseExclusionSurvivesMissingMetadataUntilReplacement() async {
+        let monitor = HealthMonitor { _ in HealthReport(state: .healthy) }
+        func container(_ id: String, image: String) -> ServerEntry {
+            entry(command: "com.docker.backend", container: DockerContainer(
+                id: id, name: "service", image: image, composeProject: nil, composeService: nil,
+                workingDirectory: nil, hostPort: 55418, containerPort: nil
+            ))
+        }
+        XCTAssertNil(monitor.update([container("db", image: "postgres:16")], reason: .poll) {})
+        XCTAssertNil(monitor.update([entry(command: "com.docker.backend")], reason: .manual) {})
+        let replacement = monitor.update([container("metrics", image: "postgres-exporter:1")], reason: .poll) {}
+        XCTAssertNotNil(replacement)
+        await replacement?.value
+        XCTAssertEqual(monitor.report(for: 55418)?.state, .healthy)
+    }
+
     func testDockerReplacementInvalidatesHealthWithSameBackendPID() async {
         func docker(_ id: String) -> ServerEntry {
             entry(command: "com.docker.backend", container: DockerContainer(
@@ -181,12 +233,15 @@ final class HealthCheckScheduleTests: XCTestCase {
                 workingDirectory: nil, hostPort: 55418, containerPort: 80
             ))
         }
-        let monitor = HealthMonitor { ports in
-            [ports[0]: HealthReport(state: .healthy, pageTitle: "API", checkedAt: Date())]
-        }
+        let monitor = HealthMonitor { _ in HealthReport(state: .healthy, pageTitle: "API", checkedAt: Date()) }
         await monitor.update([docker("a")], reason: .poll) {}?.value
         XCTAssertEqual(monitor.report(for: 55418)?.pageTitle, "API")
         XCTAssertNil(monitor.update([docker("a")], reason: .poll) {})
+        let missing = entry(command: "com.docker.backend")
+        XCTAssertNil(monitor.update([missing], reason: .poll) {})
+        XCTAssertEqual(monitor.report(for: 55418)?.pageTitle, "API")
+        XCTAssertNil(monitor.update([docker("a")], reason: .poll) {})
+        XCTAssertNil(monitor.update([missing], reason: .poll) {})
         let replacement = monitor.update([docker("b")], reason: .poll) {}
         XCTAssertNil(monitor.report(for: 55418))
         XCTAssertNotNil(replacement)
@@ -345,13 +400,61 @@ private final class ScanRace: @unchecked Sendable {
 
 @MainActor
 final class RefreshOrderingTests: XCTestCase {
+    func testIgnoringAPortWhileQueuedPreventsTheRequest() async throws {
+        let gate = ProbeGate(blocking: 8)
+        let monitor = HealthMonitor { await gate.run($0) }
+        let busy = (51000..<51008).map {
+            ServerEntry(port: $0, pids: [], command: "node", user: "test", addresses: ["127.0.0.1"])
+        }
+        let listener = ServerEntry(port: 59103, pids: [], command: "node", user: "test", addresses: ["127.0.0.1"])
+        let previous = UserDefaults.standard.object(forKey: "ignoredPorts")
+        defer { UserDefaults.standard.set(previous, forKey: "ignoredPorts") }
+        let first = monitor.update(busy, reason: .poll) {}
+        for _ in 0..<1000 {
+            if await gate.started() { break }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        let store = ServerStore(scan: { busy + [listener] }, healthMonitor: monitor, useSnapshots: false, observeSystem: false)
+        store.refresh()
+        for _ in 0..<1000 {
+            if store.lastScan != nil { break }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        XCTAssertEqual(store.entries.count, 9)
+        store.ignorePort(listener)
+        await gate.release()
+        await first?.value
+        try await Task.sleep(for: .milliseconds(50))
+        let calls = await gate.count()
+        XCTAssertEqual(calls, 8)
+        XCTAssertNil(monitor.report(for: listener.port))
+    }
+
+    func testIgnoredListenerIsTrackedWithoutProbingOnRefresh() async throws {
+        let listener = ServerEntry(port: 59103, pids: [], command: "node", user: "test", addresses: ["127.0.0.1"])
+        let previous = UserDefaults.standard.object(forKey: "ignoredPorts")
+        defer { UserDefaults.standard.set(previous, forKey: "ignoredPorts") }
+        let monitor = HealthMonitor { _ in
+            XCTFail("Ignored listener was probed")
+            return HealthReport(state: .unknown)
+        }
+        let store = ServerStore(scan: { [listener] }, healthMonitor: monitor, useSnapshots: false, observeSystem: false)
+        store.ignorePort(listener)
+        store.refresh(.manual)
+        for _ in 0..<1000 {
+            if store.lastScan != nil { break }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        XCTAssertEqual(store.entries.first?.port, listener.port)
+        XCTAssertTrue(store.candidateEntries.isEmpty)
+        try await Task.sleep(for: .milliseconds(50))
+    }
+
     func testRescanRetainsManualCheckAndDisablingClearsVisibleIssues() async throws {
         let race = ScanRace()
         defer { race.releaseFirst.signal() }
         let listener = ServerEntry(port: 3000, pids: [], command: "node", user: "test", addresses: ["127.0.0.1"])
-        let monitor = HealthMonitor { ports in
-            [ports[0]: HealthReport(state: .hung, checkedAt: Date())]
-        }
+        let monitor = HealthMonitor { _ in HealthReport(state: .hung, checkedAt: Date()) }
         await monitor.update([listener], reason: .poll) {}?.value
         let original = monitor.report(for: listener.port)?.checkedAt
         let store = ServerStore(scan: {

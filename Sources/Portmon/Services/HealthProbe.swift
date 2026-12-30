@@ -17,41 +17,24 @@ import Foundation
 ///
 /// `URLSession` collapses most of those into one opaque `URLError`, so a failed request
 /// is followed by a raw-socket exchange that looks at the bytes on the wire.
-enum HealthProbe {
+final class HealthProbe: Sendable {
     /// We only ever need the `<head>`; the cap stops a streaming endpoint from
     /// holding a probe open for the whole resource timeout.
     private static let maxBodyBytes = 64 * 1024
 
-    /// HealthMonitor bounds the batch across overlapping refreshes.
-    static func probe(ports: [Int], timeout: TimeInterval = 1.5) async -> [Int: HealthReport] {
-        let context = Context(timeout: timeout)
-        defer { context.invalidate() }
+    // One session pair per refresh, shared by all ports in its sliding window.
+    private let context = Context(timeout: 1.5)
 
-        return await withTaskGroup(of: (Int, HealthReport).self) { group in
-            for port in ports {
-                group.addTask {
-                    (port, await Self.probe(port: port, context: context))
-                }
-            }
+    deinit { context.invalidate() }
 
-            var collected: [Int: HealthReport] = [:]
-            for await (port, report) in group {
-                collected[port] = report
-            }
-            return collected
-        }
-    }
-
-    // MARK: - One port
-
-    private static func probe(port: Int, context: Context) async -> HealthReport {
-        let report = await probe(port: port, loopback: .v4, context: context)
+    func probe(port: Int) async -> HealthReport {
+        let report = await Self.probe(port: port, loopback: .v4, context: context)
         guard report.state == .refused else { return report }
 
         // Vite, Astro and Next bind `localhost`, which on this machine resolves to `::1`
         // only. Nothing answers on 127.0.0.1 and the server is very much alive, so a
         // refusal is never the final answer until IPv6 has refused too.
-        let overIPv6 = await probe(port: port, loopback: .v6, context: context)
+        let overIPv6 = await Self.probe(port: port, loopback: .v6, context: context)
         return overIPv6.state == .refused ? report : overIPv6
     }
 
