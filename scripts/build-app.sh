@@ -18,17 +18,19 @@ VERSION="${VERSION:-0.2.0}"
 BUILD_NUMBER="${BUILD_NUMBER:-2}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 
-# The feed is served straight from the repo. It's baked into every build's
-# Info.plist and can't move afterwards without orphaning everyone on an older
-# version, so it defaults here rather than being passed in per release.
-SPARKLE_FEED_URL="${SPARKLE_FEED_URL:-https://raw.githubusercontent.com/buluma/portmon/main/appcast.xml}"
+# The feed is an asset on every GitHub release, and this URL always resolves to the
+# newest one. It's baked into every build's Info.plist and can't move afterwards
+# without orphaning everyone on an older version, so it defaults here rather than
+# being passed in per release. It names no branch: 0.3.4 to 0.3.6 shipped pointing at
+# a `main` branch this repo has never had.
+SPARKLE_FEED_URL="${SPARKLE_FEED_URL:-https://github.com/buluma/portmon/releases/latest/download/appcast.xml}"
 
 # The EdDSA public key updates are verified against. Public by design — it ships
 # in the Info.plist of every copy — and pinned here for the same reason as the
 # feed URL: changing it invalidates every signature an installed copy will
-# accept. Its private half lives in the login keychain and never enters the repo;
-# `sign_update` reads it from there at release time.
-SPARKLE_PUBLIC_KEY="${SPARKLE_PUBLIC_KEY:-nwuSNKWY2YAhvGb8G4DF2Zxmpugdei3TaQekrb2S/vg=}"
+# accept. Its private half lives in the login keychain (account "portmon") and in the
+# SPARKLE_PRIVATE_KEY Actions secret, and never enters the repo.
+SPARKLE_PUBLIC_KEY="${SPARKLE_PUBLIC_KEY:-LVWxO6N2QU7oGwov/3w1lHGPlpP5c78ljAEjAAnr/l0=}"
 
 APP_DIR="$ROOT/dist/$APP_NAME.app"
 CONTENTS_DIR="$APP_DIR/Contents"
