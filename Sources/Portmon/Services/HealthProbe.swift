@@ -18,43 +18,26 @@ import Foundation
 /// `URLSession` collapses most of those into one opaque `URLError`, so a failed request
 /// is followed by a raw-socket exchange that looks at the bytes on the wire.
 enum HealthProbe {
-    /// Probes in flight at once. Enough to keep a full port list quick, low enough that
-    /// a machine full of hung servers doesn't open thirty sockets at a time.
-    private static let maxInFlight = 8
-
     /// We only ever need the `<head>`; the cap stops a streaming endpoint from
     /// holding a probe open for the whole resource timeout.
     private static let maxBodyBytes = 64 * 1024
 
-    /// Probes many ports concurrently. Never throws; a failure is a `HealthReport` state.
+    /// HealthMonitor bounds the batch across overlapping refreshes.
     static func probe(ports: [Int], timeout: TimeInterval = 1.5) async -> [Int: HealthReport] {
-        let pending = Set(ports).sorted()
         let context = Context(timeout: timeout)
         defer { context.invalidate() }
 
         return await withTaskGroup(of: (Int, HealthReport).self) { group in
-            var iterator = pending.makeIterator()
-            var started = 0
-
-            while started < Self.maxInFlight, let port = iterator.next() {
+            for port in ports {
                 group.addTask {
-                    return (port, await Self.probe(port: port, context: context))
+                    (port, await Self.probe(port: port, context: context))
                 }
-                started += 1
             }
 
             var collected: [Int: HealthReport] = [:]
-
-            while let (port, report) = await group.next() {
+            for await (port, report) in group {
                 collected[port] = report
-
-                if let next = iterator.next() {
-                    group.addTask {
-                        return (next, await Self.probe(port: next, context: context))
-                    }
-                }
             }
-
             return collected
         }
     }

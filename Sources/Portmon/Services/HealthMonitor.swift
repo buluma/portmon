@@ -24,6 +24,10 @@ final class HealthMonitor {
     private var reports: [Int: HealthReport] = [:]
     private var pending: [Int: UUID] = [:]
 
+    // Superseded requests still occupy sockets until their network work finishes.
+    private var availableSlots = 8
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
     init(probe: @escaping @Sendable ([Int]) async -> [Int: HealthReport] = { await HealthProbe.probe(ports: $0) }) {
         self.probe = probe
     }
@@ -34,6 +38,11 @@ final class HealthMonitor {
 
     func invalidatePending() {
         pending.removeAll()
+    }
+
+    func clear() {
+        invalidatePending()
+        reports.removeAll()
     }
 
     /// A non-HTTP answer is final for the lifetime of the listener. Asking again
@@ -70,7 +79,7 @@ final class HealthMonitor {
         }
         listeners = current
         guard enabled else {
-            invalidatePending()
+            clear()
             return nil
         }
 
@@ -88,9 +97,30 @@ final class HealthMonitor {
         // Removing a port also retires its token, even if it comes back unchanged.
         let token = UUID()
         for port in ports { pending[port] = token }
-        return Task { [weak self, probe] in
-            let results = await probe(ports)
+        return Task { [weak self] in
             guard let self else { return }
+            var results: [Int: HealthReport] = [:]
+            var remaining = ports.sorted()[...]
+            while !remaining.isEmpty {
+                while availableSlots == 0 {
+                    await withCheckedContinuation { waiting.append($0) }
+                }
+
+                // Recheck ownership after waiting so superseded work never hits the wire.
+                let batch = remaining.prefix(availableSlots)
+                remaining = remaining.dropFirst(batch.count)
+                let active = batch.filter { pending[$0] == token }
+                guard !active.isEmpty else { continue }
+
+                availableSlots -= active.count
+                let batchResults = await probe(active)
+                results.merge(batchResults) { _, report in report }
+                availableSlots += active.count
+                for waiter in waiting { waiter.resume() }
+                waiting.removeAll()
+            }
+
+            // Publish once per refresh. Each store commit also samples the CPU trace.
             var changed = false
             for port in ports where pending[port] == token {
                 pending[port] = nil

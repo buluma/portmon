@@ -83,7 +83,12 @@ final class ServerStore {
     var healthProbeEnabled: Bool = Preferences.healthProbeEnabled {
         didSet {
             Preferences.healthProbeEnabled = healthProbeEnabled
-            if !healthProbeEnabled { healthMonitor.invalidatePending() }
+            if !healthProbeEnabled {
+                healthMonitor.clear()
+                applyHealth(to: &entries)
+                inputsChanged()
+                if persistSnapshots { SnapshotCache.save(entries) }
+            }
         }
     }
 
@@ -115,9 +120,11 @@ final class ServerStore {
     @ObservationIgnored private let persistSnapshots: Bool
     @ObservationIgnored private let sampler = ProcessMetricsSampler()
     @ObservationIgnored private let gitInspector = GitInspector()
-    @ObservationIgnored private let healthMonitor = HealthMonitor()
+    @ObservationIgnored private let healthMonitor: HealthMonitor
     @ObservationIgnored private let tunnelService = TunnelService()
 
+    // A rescan can replace the scan task before a manual check has been scheduled.
+    @ObservationIgnored private var manualCheckPending = false
     @ObservationIgnored private var scanTask: Task<Void, Never>?
     @ObservationIgnored private var messageTask: Task<Void, Never>?
     @ObservationIgnored private var timer: Timer?
@@ -132,12 +139,15 @@ final class ServerStore {
 
     init(
         scan: @escaping @Sendable () throws -> [ServerEntry] = { try PortScanner().scan() },
+        healthMonitor: HealthMonitor = HealthMonitor(),
         useSnapshots: Bool = true,
         observeSystem: Bool = true
     ) {
+        self.healthMonitor = healthMonitor
         self.scan = scan
         self.persistSnapshots = useSnapshots
         entries = useSnapshots ? SnapshotCache.load() : []
+        if !healthProbeEnabled { applyHealth(to: &entries) }
         isWarmStart = !entries.isEmpty
         rebuildDerived()
         if observeSystem { observeSleepWake() }
@@ -309,6 +319,7 @@ final class ServerStore {
 
     func refresh(_ reason: RefreshReason = .poll) {
         if isScanning && reason == .poll { return }
+        if reason == .manual { manualCheckPending = true }
 
         scanTask?.cancel()
         scanTask = Task { [weak self] in
@@ -373,7 +384,9 @@ final class ServerStore {
         pruneRecentlyKilled()
 
         // Awaiting probes here made scans outlast the 2s poll for wedged servers.
-        healthMonitor.update(enriched, reason: reason, enabled: healthProbeEnabled) { [weak self] in
+        let checkReason = manualCheckPending ? RefreshReason.manual : reason
+        manualCheckPending = false
+        healthMonitor.update(enriched, reason: checkReason, enabled: healthProbeEnabled) { [weak self] in
             guard let self else { return }
             var updated = entries
             applyHealth(to: &updated)
