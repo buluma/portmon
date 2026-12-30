@@ -92,8 +92,8 @@ Sort by port, name, CPU, memory, uptime or most recently started. Group smartly 
 flat, by project, or by kind.
 
 Every action lives on the expanded row: open, copy local or network URL, reveal in Finder,
-open in your terminal or editor, restart the dev server with the right package manager, pin,
-ignore, kill. Nothing is more than one click deep.
+open in your terminal or editor, restart the container, or the dev server with the right package
+manager, pin, ignore, kill. Nothing is more than one click deep.
 
 ## Sharing a port publicly
 

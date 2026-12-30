@@ -751,15 +751,23 @@ final class ServerStore {
     }
 
     private func stopContainers(_ ids: [String]) {
+        changeContainers(ids, failure: "Could not stop the container.") { DockerScanner.stop(containerIDs: $0) }
+    }
+
+    private func changeContainers(
+        _ ids: [String],
+        failure: String,
+        action: @escaping @Sendable ([String]) -> Bool
+    ) {
         let unique = Array(Set(ids)).sorted()
         guard !unique.isEmpty else { return }
 
         Task { [weak self] in
-            let stopped = await Task.detached(priority: .utility) {
-                DockerScanner.stop(containerIDs: unique)
+            let succeeded = await Task.detached(priority: .utility) {
+                action(unique)
             }.value
-            if !stopped {
-                self?.actionMessage = "Could not stop the container."
+            if !succeeded {
+                self?.actionMessage = failure
                 self?.clearActionMessageLater()
             }
             self?.refresh(force: true)
@@ -767,8 +775,16 @@ final class ServerStore {
     }
 
     func restart(_ row: ServerRowModel) {
+        // Before looking for a dev command: a Compose directory can hold a `package.json`,
+        // and running that would start a second copy on the host.
+        if let container = row.entry.container {
+            changeContainers([container.id], failure: "Could not restart the container.") {
+                DockerScanner.restart(containerIDs: $0)
+            }
+            return
+        }
+
         guard
-            canRestart(row),
             let path = row.entry.path,
             let command = AppLauncher.devCommand(for: path)
         else {
@@ -792,10 +808,9 @@ final class ServerStore {
         }
     }
 
-    /// Never for a container. Its Compose directory can hold a `package.json`, but the dev
-    /// command would start a second copy on the host, and the only process is Docker's own.
     func canRestart(_ row: ServerRowModel) -> Bool {
-        guard row.entry.container == nil, let path = row.entry.path else { return false }
+        if row.entry.container != nil { return true }
+        guard let path = row.entry.path else { return false }
         return AppLauncher.devCommand(for: path) != nil
     }
 

@@ -217,7 +217,7 @@ final class DockerBackendKillTests: XCTestCase {
         XCTAssertTrue(docker.isRunning)
     }
 
-    func testRestartingAnIdentifiedContainerNeverSignalsDocker() async throws {
+    func testRestartingAContainerAsksDockerAndNeverSignalsIt() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -225,7 +225,8 @@ final class DockerBackendKillTests: XCTestCase {
         let docker = try startProcess()
         defer { docker.terminate() }
         let container = DockerContainer(
-            id: "web", name: "web", image: "node:22", composeProject: "shop", composeService: "web",
+            // Matches nothing, so the real docker CLI refuses it wherever this runs.
+            id: "portmon-test-no-such-container", name: "web", image: "node:22", composeProject: "shop", composeService: "web",
             workingDirectory: dir.path, hostPort: 3000, containerPort: 3000
         )
         let row = ServerRowModel(entry: ServerEntry(
@@ -236,11 +237,12 @@ final class DockerBackendKillTests: XCTestCase {
 
         XCTAssertNotNil(AppLauncher.devCommand(for: dir.path))
         XCTAssertEqual(row.killablePIDs, [])
-        XCTAssertFalse(store.canRestart(row))
+        XCTAssertTrue(store.canRestart(row))
         // Going further with a live pid would stop it and open a terminal.
         guard row.killablePIDs.isEmpty else { return }
         store.restart(row)
-        try await Task.sleep(for: .milliseconds(200))
+        for _ in 0..<500 where store.actionMessage == nil { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(store.actionMessage, "Could not restart the container.")
         XCTAssertTrue(docker.isRunning)
     }
 
