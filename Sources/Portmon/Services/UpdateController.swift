@@ -7,7 +7,7 @@ import Sparkle
 ///
 /// The feed URL and the EdDSA public key come from the bundle's Info.plist, which the
 /// build script fills in from `SPARKLE_FEED_URL` and `SPARKLE_PUBLIC_KEY`. A build
-/// without those — running from source, or a local `make publish-local` — simply has no
+/// without those — running from source, for example — simply has no
 /// updater, rather than a broken one that errors when you ask it to check.
 @MainActor
 @Observable
