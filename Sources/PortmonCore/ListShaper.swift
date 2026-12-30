@@ -51,6 +51,17 @@ public struct ServerRowModel: Identifiable, Hashable, Sendable {
         Array(Set(([entry] + related).flatMap(\.pids))).sorted()
     }
 
+    /// Ports whose container is unknown. Their only process is Docker's own.
+    public var unidentifiedContainerCount: Int {
+        ([entry] + related).filter(\.isUnidentifiedContainer).count
+    }
+
+    /// Leaves out Docker's own process. It serves every container, so signalling it for
+    /// one unidentified port would take them all down.
+    public var killablePIDs: [Int32] {
+        Array(Set(([entry] + related).filter { !$0.isUnidentifiedContainer }.flatMap(\.pids))).sorted()
+    }
+
     public var portCount: Int { related.count + 1 }
 }
 

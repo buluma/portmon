@@ -178,6 +178,8 @@ fills, which blocks cloudflared and takes the tunnel down.
 **Kill reports failure.** `kill(2)` returns EPERM for processes you don't own. Animating the
 row away regardless is a lie — the server is still there and returns on the next scan.
 
+**Never signal `com.docker.backend`.** It holds the port of every container, so killing it for one unidentified port takes all of them down. A row has no container whenever `docker ps` fails or doesn't list the port. Kill and Restart use `killablePIDs`, which leaves it out, and the footer says the container couldn't be identified.
+
 **Don't hand-draw an `.icns`.** macOS 26 puts a legacy icon in its own rounded container but
 doesn't mask it, so a self-drawn squircle renders as a squircle inside a squircle, and a
 full-bleed square renders as a square. `actool` compiles `Resources/AppIcon.icon` into both

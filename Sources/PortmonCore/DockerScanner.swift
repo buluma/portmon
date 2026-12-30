@@ -73,8 +73,11 @@ public enum DockerScanner {
     }
 
     /// Parses the `0.0.0.0:8080->80/tcp, [::]:8080->80/tcp` shape of `docker ps`.
+    ///
+    /// Docker collapses consecutive ports into `0.0.0.0:9000-9001->9000-9001/tcp`, but
+    /// only when host and container ports match. Remapped ports are listed one by one.
     static func portMappings(from ports: String) -> [(hostPort: Int, containerPort: Int?)] {
-        let pattern = #"(?:(?:0\.0\.0\.0|127\.0\.0\.1|\[::\]|\*)\:)?(\d+)->(\d+)\/tcp"#
+        let pattern = #"(?:(?:0\.0\.0\.0|127\.0\.0\.1|\[::\]|\*)\:)?(\d+)(?:-(\d+))?->(\d+)(?:-(\d+))?\/tcp"#
 
         guard let regex = try? NSRegularExpression(pattern: pattern) else {
             return []
@@ -85,18 +88,24 @@ public enum DockerScanner {
         var mappings: [(hostPort: Int, containerPort: Int?)] = []
 
         for match in regex.matches(in: ports, range: range) {
+            func number(_ group: Int) -> Int? {
+                Range(match.range(at: group), in: ports).flatMap { Int(ports[$0]) }
+            }
+
+            guard let hostPort = number(1), let containerPort = number(3) else { continue }
+            let lastHostPort = number(2) ?? hostPort
+            let lastContainerPort = number(4) ?? containerPort
+
             guard
-                let hostRange = Range(match.range(at: 1), in: ports),
-                let hostPort = Int(ports[hostRange]),
-                !seen.contains(hostPort)
+                hostPort <= lastHostPort, lastHostPort <= Int(UInt16.max),
+                lastHostPort - hostPort == lastContainerPort - containerPort
             else {
                 continue
             }
 
-            let containerPort = Range(match.range(at: 2), in: ports).flatMap { Int(ports[$0]) }
-
-            seen.insert(hostPort)
-            mappings.append((hostPort, containerPort))
+            for port in hostPort...lastHostPort where seen.insert(port).inserted {
+                mappings.append((port, containerPort + port - hostPort))
+            }
         }
 
         return mappings

@@ -354,6 +354,11 @@ public struct ServerEntry: Identifiable, Codable, Hashable, Sendable {
         return .other
     }
 
+    /// Docker holds this port, but nothing says which container is behind it.
+    public var isUnidentifiedContainer: Bool {
+        container == nil && command.lowercased() == "com.docker.backend"
+    }
+
     public var state: EntryState {
         guard let project else { return .active }
         if project.isStaleWorktree { return .staleWorktree }

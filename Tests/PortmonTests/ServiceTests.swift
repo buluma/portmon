@@ -183,6 +183,62 @@ final class TunnelOwnershipTests: XCTestCase {
     }
 }
 
+@MainActor
+final class DockerBackendKillTests: XCTestCase {
+    private func startProcess() throws -> Process {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        process.arguments = ["60"]
+        try process.run()
+        return process
+    }
+
+    private func entry(_ port: Int, _ process: Process, command: String) -> ServerEntry {
+        ServerEntry(port: port, pids: [process.processIdentifier], command: command, user: "test", addresses: ["*"])
+    }
+
+    private func stops(_ process: Process) async throws -> Bool {
+        for _ in 0..<100 where process.isRunning { try await Task.sleep(for: .milliseconds(10)) }
+        return !process.isRunning
+    }
+
+    func testUnidentifiedContainerNeverSignalsDocker() async throws {
+        let docker = try startProcess()
+        defer { docker.terminate() }
+        let store = ServerStore(scan: { [] }, useSnapshots: false, observeSystem: false)
+        let row = ServerRowModel(entry: entry(9000, docker, command: "com.docker.backend"), related: [])
+
+        store.kill(row)
+        XCTAssertEqual(store.actionMessage, "Couldn't identify the container on this port.")
+        store.actionMessage = nil
+        store.kill(rows: [row])
+        XCTAssertNotNil(store.actionMessage)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(docker.isRunning)
+    }
+
+    func testBulkKillSkipsDockerAndStopsTheRest() async throws {
+        let docker = try startProcess()
+        let node = try startProcess()
+        let sibling = try startProcess()
+        defer { for process in [docker, node, sibling] { process.terminate() } }
+        let store = ServerStore(scan: { [] }, useSnapshots: false, observeSystem: false)
+
+        // Rows fold by project, so Docker can also sit behind another row's primary port.
+        store.kill(rows: [
+            ServerRowModel(entry: entry(3000, node, command: "node"), related: []),
+            ServerRowModel(entry: entry(3001, sibling, command: "node"), related: [entry(9000, docker, command: "com.docker.backend")])
+        ])
+
+        let nodeStopped = try await stops(node)
+        let siblingStopped = try await stops(sibling)
+        XCTAssertTrue(nodeStopped)
+        XCTAssertTrue(siblingStopped)
+        XCTAssertTrue(docker.isRunning)
+        XCTAssertNotNil(store.actionMessage)
+    }
+}
+
 private final class ScanRace: @unchecked Sendable {
     private let lock = NSLock()
     private var count = 0

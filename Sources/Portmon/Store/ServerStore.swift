@@ -634,7 +634,7 @@ final class ServerStore {
             return
         }
 
-        signal(pids: row.allPIDs)
+        signal([row])
 
     }
 
@@ -681,8 +681,7 @@ final class ServerStore {
             stopContainers(containerIDs)
         }
 
-        let pids = targets.filter { $0.entry.container == nil }.flatMap(\.allPIDs)
-        signal(pids: Array(Set(pids)).sorted())
+        signal(targets.filter { $0.entry.container == nil })
 
     }
 
@@ -691,17 +690,30 @@ final class ServerStore {
     /// `kill(2)` fails with EPERM for processes owned by root or another user, and the
     /// row animating away regardless would be a lie — the server is still there, and it
     /// reappears on the next scan with no explanation.
-    private func signal(pids: [Int32]) {
+    private func signal(_ targets: [ServerRowModel]) {
+        let pids = Set(targets.flatMap(\.killablePIDs)).sorted()
+        let unidentified = targets.reduce(0) { $0 + $1.unidentifiedContainerCount }
+        var problems: [String] = []
         var denied = 0
 
         for pid in pids where Darwin.kill(pid, SIGTERM) != 0 {
             if errno == EPERM { denied += 1 }
         }
 
+        if unidentified > 0 {
+            problems.append(unidentified == 1
+                ? "Couldn't identify the container on this port."
+                : "Couldn't identify the containers on \(unidentified) ports.")
+        }
+
         if denied > 0 {
-            actionMessage = denied == 1
+            problems.append(denied == 1
                 ? "Couldn't kill that process — it belongs to another user."
-                : "Couldn't kill \(denied) processes — they belong to another user."
+                : "Couldn't kill \(denied) processes — they belong to another user.")
+        }
+
+        if !problems.isEmpty {
+            actionMessage = problems.joined(separator: " ")
             clearActionMessageLater()
         }
 
@@ -762,8 +774,10 @@ final class ServerStore {
             return
         }
 
-        let pids = row.allPIDs
-        signal(pids: pids)
+        let pids = row.killablePIDs
+        signal([row])
+        // Nothing was stopped, so starting the command again would run a second copy.
+        guard !pids.isEmpty else { return }
         Task { [weak self] in
             for _ in 0..<50 {
                 if pids.allSatisfy({ Darwin.kill($0, 0) != 0 && errno == ESRCH }) {

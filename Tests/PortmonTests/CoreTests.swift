@@ -91,6 +91,39 @@ final class DockerScannerTests: XCTestCase {
         XCTAssertEqual(mappings.map(\.hostPort), [5432, 6379])
     }
 
+    func testExpandsPortRanges() {
+        let mappings = DockerScanner.portMappings(from: "0.0.0.0:9000-9002->9000-9002/tcp, [::]:9000-9002->9000-9002/tcp")
+
+        XCTAssertEqual(mappings.map(\.hostPort), [9000, 9001, 9002])
+        XCTAssertEqual(mappings.map(\.containerPort), [9000, 9001, 9002])
+    }
+
+    func testParsesRangesBesideSingleAndRemappedPorts() {
+        let mappings = DockerScanner.portMappings(
+            from: "443/tcp, 127.0.0.1:5671-5672->5671-5672/tcp, 0.0.0.0:15672->15672/tcp, 0.0.0.0:8080->80/tcp"
+        )
+
+        XCTAssertEqual(mappings.map(\.hostPort), [5671, 5672, 15672, 8080])
+        XCTAssertEqual(mappings.map(\.containerPort), [5671, 5672, 15672, 80])
+    }
+
+    func testIgnoresUDPAndMalformedRanges() {
+        XCTAssertTrue(DockerScanner.portMappings(from: "0.0.0.0:9998-9999->9998-9999/udp").isEmpty)
+        XCTAssertTrue(DockerScanner.portMappings(from: "9000-9001/tcp").isEmpty)
+        XCTAssertTrue(DockerScanner.portMappings(from: "0.0.0.0:9001-9000->9001-9000/tcp").isEmpty)
+        XCTAssertTrue(DockerScanner.portMappings(from: "0.0.0.0:9000-9002->9000-9001/tcp").isEmpty)
+        XCTAssertTrue(DockerScanner.portMappings(from: "0.0.0.0:1-99999999999->1-99999999999/tcp").isEmpty)
+    }
+
+    func testRangeIdentifiesTheContainerOnEveryPort() {
+        let row = ["abc", "minio", "minio/minio", "0.0.0.0:9000-9001->9000-9001/tcp", "", "", ""].joined(separator: "\t")
+        let containers = DockerScanner.parse(row)
+
+        XCTAssertEqual(containers.keys.sorted(), [9000, 9001])
+        XCTAssertEqual(containers[9001]?.name, "minio")
+        XCTAssertEqual(containers[9001]?.containerPort, 9001)
+    }
+
     func testIgnoresUnpublishedPorts() {
         XCTAssertTrue(DockerScanner.portMappings(from: "5432/tcp").isEmpty)
         XCTAssertTrue(DockerScanner.portMappings(from: "").isEmpty)
