@@ -516,7 +516,7 @@ private struct Stat: View {
 // MARK: - Flow layout
 
 /// Wraps action buttons onto as many lines as they need. The action set varies by
-/// row — a Docker container has no Restart, a database has no Open — so a fixed
+/// row — a bare process has no Restart, a database has no Open — so a fixed
 /// grid would leave holes.
 struct FlowRow: Layout {
     var spacing: CGFloat = 6

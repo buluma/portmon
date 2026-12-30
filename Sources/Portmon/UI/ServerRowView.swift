@@ -247,6 +247,12 @@ struct ServerRowView: View {
     }
 
     private func killWithAnimation() {
+        // Nothing here can be signalled, so the row has to stay and the store says why.
+        if entry.container == nil, row.killablePIDs.isEmpty {
+            store.kill(row)
+            return
+        }
+
         withAnimation(store.animation(Theme.Motion.kill)) { isKilling = true }
 
         Task {

@@ -75,8 +75,11 @@ public enum DockerScanner {
     }
 
     /// Parses the `0.0.0.0:8080->80/tcp, [::]:8080->80/tcp` shape of `docker ps`.
+    ///
+    /// Docker collapses consecutive ports into `0.0.0.0:9000-9001->9000-9001/tcp`, but
+    /// only when host and container ports match. Remapped ports are listed one by one.
     static func portMappings(from ports: String) -> [(hostPort: Int, containerPort: Int?)] {
-        let pattern = #"(?:(?:0\.0\.0\.0|127\.0\.0\.1|\[::\]|\*)\:)?(\d+)->(\d+)\/tcp"#
+        let pattern = #"(?:(?:0\.0\.0\.0|127\.0\.0\.1|\[::\]|\*)\:)?(\d+)(?:-(\d+))?->(\d+)(?:-(\d+))?\/tcp"#
 
         guard let regex = try? NSRegularExpression(pattern: pattern) else {
             return []
@@ -87,18 +90,24 @@ public enum DockerScanner {
         var mappings: [(hostPort: Int, containerPort: Int?)] = []
 
         for match in regex.matches(in: ports, range: range) {
+            func number(_ group: Int) -> Int? {
+                Range(match.range(at: group), in: ports).flatMap { Int(ports[$0]) }
+            }
+
+            guard let hostPort = number(1), let containerPort = number(3) else { continue }
+            let lastHostPort = number(2) ?? hostPort
+            let lastContainerPort = number(4) ?? containerPort
+
             guard
-                let hostRange = Range(match.range(at: 1), in: ports),
-                let hostPort = Int(ports[hostRange]),
-                !seen.contains(hostPort)
+                hostPort <= lastHostPort, lastHostPort <= Int(UInt16.max),
+                lastHostPort - hostPort == lastContainerPort - containerPort
             else {
                 continue
             }
 
-            let containerPort = Range(match.range(at: 2), in: ports).flatMap { Int(ports[$0]) }
-
-            seen.insert(hostPort)
-            mappings.append((hostPort, containerPort))
+            for port in hostPort...lastHostPort where seen.insert(port).inserted {
+                mappings.append((port, containerPort + port - hostPort))
+            }
         }
 
         return mappings
@@ -106,15 +115,25 @@ public enum DockerScanner {
 
     // MARK: - Actions
 
+    /// Docker waits out each container's stop grace period, which its owner can lengthen,
+    /// before it answers. The usual limit reported a failure while the container was still
+    /// shutting down.
+    private static let stopTimeout: TimeInterval = 60
+
     public static func stop(containerIDs: [String]) -> Bool {
         guard let docker = executablePath(), !containerIDs.isEmpty else { return false }
-        return run(docker, ["stop"] + containerIDs) != nil
+        return run(docker, ["stop"] + containerIDs, timeout: stopTimeout) != nil
+    }
+
+    public static func restart(containerIDs: [String]) -> Bool {
+        guard let docker = executablePath(), !containerIDs.isEmpty else { return false }
+        return run(docker, ["restart"] + containerIDs, timeout: stopTimeout) != nil
     }
 
     // MARK: - Process
 
-    private static func run(_ executable: String, _ arguments: [String]) -> String? {
-        guard let result = ProcessRunner.run(executable, arguments), result.status == 0 else { return nil }
+    private static func run(_ executable: String, _ arguments: [String], timeout: TimeInterval = 10) -> String? {
+        guard let result = ProcessRunner.run(executable, arguments, timeout: timeout), result.status == 0 else { return nil }
         return String(data: result.output, encoding: .utf8)
     }
 }

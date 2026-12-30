@@ -360,6 +360,16 @@ public struct ServerEntry: Identifiable, Codable, Hashable, Sendable {
         return .other
     }
 
+    /// Docker's own process holds this port, whichever container is behind it.
+    public var isDockerBackend: Bool {
+        command.lowercased() == "com.docker.backend"
+    }
+
+    /// Docker holds this port, but nothing says which container is behind it.
+    public var isUnidentifiedContainer: Bool {
+        container == nil && isDockerBackend
+    }
+
     public var state: EntryState {
         guard let project else { return .active }
         if project.isStaleWorktree { return .staleWorktree }
