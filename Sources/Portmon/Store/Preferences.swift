@@ -77,8 +77,9 @@ enum Preferences {
         set { defaults.set(newValue, forKey: Key.refreshInterval) }
     }
 
-    /// Each port is checked once when it first appears, not on every scan — repeated
-    /// probing was what made the list flicker.
+    /// Each port is checked when it first appears and then at most once a minute, not on
+    /// every scan; a port that isn't HTTP is checked once per process.
+    /// Repeated probing was what made the list flicker.
     static var healthProbeEnabled: Bool {
         get { defaults.object(forKey: Key.healthProbeEnabled) as? Bool ?? true }
         set { defaults.set(newValue, forKey: Key.healthProbeEnabled) }

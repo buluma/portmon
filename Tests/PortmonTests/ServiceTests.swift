@@ -1,7 +1,7 @@
 import XCTest
 import Foundation
 import Darwin
-import PortmonCore
+@testable import PortmonCore
 @testable import PortmonApp
 
 private actor ProbeGate {
@@ -42,6 +42,48 @@ final class HealthProbeServiceTests: XCTestCase {
         XCTAssertEqual(current[3000]?.state, .healthy)
         let calls = await gate.count()
         XCTAssertEqual(calls, 2)
+    }
+}
+
+@MainActor
+final class HealthCheckScheduleTests: XCTestCase {
+    private let now = Date()
+
+    private func entry(command: String = "java", container: DockerContainer? = nil) -> ServerEntry {
+        ServerEntry(port: 55418, pids: [42], command: command, user: "test", addresses: ["127.0.0.1"], container: container)
+    }
+
+    private func report(_ state: HealthState, age: TimeInterval) -> HealthReport {
+        HealthReport(state: state, checkedAt: now.addingTimeInterval(-age))
+    }
+
+    func testPortWithoutAReportIsChecked() {
+        XCTAssertTrue(ServerStore.needsHealthCheck(entry(), report: nil, now: now))
+    }
+
+    func testNonHTTPPortIsNotCheckedAgain() {
+        XCTAssertFalse(ServerStore.needsHealthCheck(entry(), report: report(.nonHTTP, age: 3600), now: now))
+    }
+
+    func testOtherResultsAreCheckedAgainOnceStale() {
+        for state in [HealthState.healthy, .hung, .refused] {
+            XCTAssertFalse(ServerStore.needsHealthCheck(entry(), report: report(state, age: 59), now: now), "\(state)")
+            XCTAssertTrue(ServerStore.needsHealthCheck(entry(), report: report(state, age: 60), now: now), "\(state)")
+        }
+    }
+
+    func testNonHTTPContainerIsCheckedAgainOnceStale() {
+        let docker = entry(command: "com.docker.backend", container: DockerContainer(
+            id: "abc", name: "api", image: "api:dev", composeProject: nil, composeService: nil,
+            workingDirectory: nil, hostPort: 55418, containerPort: 80
+        ))
+        XCTAssertFalse(ServerStore.needsHealthCheck(docker, report: report(.nonHTTP, age: 59), now: now))
+        XCTAssertTrue(ServerStore.needsHealthCheck(docker, report: report(.nonHTTP, age: 60), now: now))
+    }
+
+    func testSystemAndDatabasePortsAreNeverChecked() {
+        XCTAssertFalse(ServerStore.needsHealthCheck(entry(command: "rapportd"), report: nil, now: now))
+        XCTAssertFalse(ServerStore.needsHealthCheck(entry(command: "postgres"), report: nil, now: now))
     }
 }
 
