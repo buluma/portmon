@@ -403,7 +403,7 @@ final class ServerStore {
     private func applyHealth(to entries: inout [ServerEntry]) {
         for index in entries.indices {
             let entry = entries[index]
-            entries[index].health = canProbe(entry) ? healthMonitor.report(for: entry.port) : nil
+            entries[index].health = isIgnored(entry) ? nil : healthMonitor.report(for: entry)
         }
     }
 

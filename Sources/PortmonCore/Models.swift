@@ -130,7 +130,8 @@ public struct HealthReport: Codable, Sendable, Hashable {
     public var serverHeader: String?
     public var scheme: String = "http"
     public var checkedAt: Date?
-    /// A connection closed during startup can look like a non-HTTP service.
+    /// Set when the server hung up without a byte, which a starting server also does.
+    /// `true` while a scheduled retry is owed, `false` once it has been used.
     public var retryAfterClose: Bool?
 
     public init(state: HealthState = .unknown, statusCode: Int? = nil, latency: TimeInterval? = nil, pageTitle: String? = nil, serverHeader: String? = nil, scheme: String = "http", checkedAt: Date? = nil) {
@@ -304,6 +305,9 @@ public struct ServerEntry: Identifiable, Codable, Hashable, Sendable {
     public let addresses: [String]
     public let project: ProjectMetadata?
     public let container: DockerContainer?
+    /// `docker ps` failed, so a missing container means unknown rather than none.
+    /// Optional so snapshots saved by earlier versions still decode.
+    public var containerLookupFailed: Bool?
 
     // Enrichment
     public var metrics: ProcessSample?

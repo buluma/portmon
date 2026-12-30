@@ -28,6 +28,8 @@ final class HealthMonitor {
 
     private let probe: (@Sendable (Int) async -> HealthReport)?
     private var listeners: [Int: ListenerIdentity] = [:]
+    /// Kept by port across scans. A scan produces entries with no health, so without
+    /// this the probe would run again every cycle, which is what made the list flicker.
     private var reports: [Int: HealthReport] = [:]
     private var pending: [Int: Request] = [:]
 
@@ -44,6 +46,13 @@ final class HealthMonitor {
         reports[port]
     }
 
+    /// A database protocol is known to be non-HTTP without asking, so the row can say so
+    /// and withhold Open and Share. `checkedAt` stays nil because nothing was checked.
+    func report(for entry: ServerEntry) -> HealthReport? {
+        if isKnownDatabase(entry) { return HealthReport(state: .nonHTTP) }
+        return canProbe(entry) ? reports[entry.port] : nil
+    }
+
     func invalidatePending() {
         pending.removeAll()
     }
@@ -56,31 +65,51 @@ final class HealthMonitor {
     // Match the image basename exactly so postgres-exporter and redis-commander
     // remain eligible for HTTP, even with a registry, tag or digest.
     private static let databaseImages: Set<String> = [
-        "postgres", "postgresql", "postgis", "timescaledb", "pgvector", "mysql", "mariadb",
-        "percona", "mongo", "mongodb", "redis", "valkey", "memcached"
+        "postgres", "postgresql", "postgis", "timescaledb", "timescaledb-ha", "pgvector",
+        "mysql", "mysql-server", "mariadb", "percona", "percona-server",
+        "mongo", "mongodb", "mongodb-community-server",
+        "redis", "redis-stack-server", "valkey", "memcached"
     ]
 
-    private static func isDatabaseContainer(_ entry: ServerEntry) -> Bool {
-        guard let container = entry.container,
-              let name = container.image.split(separator: "/").last?.prefix(while: { $0 != ":" && $0 != "@" })
-        else { return false }
-        // Multi-protocol images also serve HTTP. The host-side port can be remapped.
-        switch name.lowercased() {
-        case "elasticsearch": return container.containerPort == 9300
-        case "clickhouse-server": return [9000, 9440].contains(container.containerPort ?? -1)
-        case "cockroach": return container.containerPort == 26257
-        default: return databaseImages.contains(name.lowercased())
+    private static func speaksDatabaseProtocol(_ entry: ServerEntry) -> Bool {
+        let product: String
+        let port: Int?
+        if let container = entry.container {
+            guard let name = container.image.split(separator: "/").last?.prefix(while: { $0 != ":" && $0 != "@" })
+            else { return false }
+            product = name.lowercased()
+            // The host-side port can be remapped.
+            port = container.containerPort
+        } else if entry.kind == .database {
+            product = entry.command.lowercased()
+            port = entry.port
+        } else {
+            return false
+        }
+
+        // These also serve HTTP, so only their own protocol's ports are excluded.
+        switch product {
+        case "elasticsearch": return port == 9300
+        // 9004 and 9005 emulate MySQL and Postgres.
+        case "clickhouse", "clickhouse-server": return [9000, 9004, 9005, 9440].contains(port ?? -1)
+        case "cockroach": return port == 26257
+        case "influxd", "surreal": return false
+        default: return entry.container == nil || databaseImages.contains(product)
         }
     }
 
-    func canProbe(_ entry: ServerEntry) -> Bool {
+    private func isKnownDatabase(_ entry: ServerEntry) -> Bool {
         if entry.container == nil, entry.command.lowercased() == "com.docker.backend",
-           listeners[entry.port]?.nativeDatabase == true { return false }
-        return Self.eligible(entry)
+           listeners[entry.port]?.nativeDatabase == true { return true }
+        return Self.speaksDatabaseProtocol(entry)
+    }
+
+    func canProbe(_ entry: ServerEntry) -> Bool {
+        !isKnownDatabase(entry) && Self.eligible(entry)
     }
 
     private static func eligible(_ entry: ServerEntry) -> Bool {
-        entry.kind != .system && entry.kind != .database && !isDatabaseContainer(entry)
+        entry.kind != .system && !speaksDatabaseProtocol(entry)
     }
 
     /// A definite non-HTTP reply is final for a native process. Repeated handshakes
@@ -111,11 +140,15 @@ final class HealthMonitor {
             let previous = listeners[port]
             // A failed docker ps leaves the backend listening. A different process
             // joining or leaving this port does not change the backend's identity.
-            let missing = ids.isEmpty && !backendPIDs.isEmpty && previous?.backendPIDs == backendPIDs
+            // An answer without this port is not a failure: carrying the old identity
+            // over would leave a web server marked as the database it replaced.
+            let missing = rows.contains { $0.containerLookupFailed == true } && ids.isEmpty
+                && !backendPIDs.isEmpty && previous?.backendPIDs == backendPIDs
             current[port] = ListenerIdentity(
                 port: port, pids: pids, containerIDs: missing ? previous?.containerIDs ?? [] : ids,
                 backendPIDs: backendPIDs,
-                nativeDatabase: missing ? previous?.nativeDatabase == true : rows.contains(where: Self.isDatabaseContainer)
+                nativeDatabase: missing ? previous?.nativeDatabase == true
+                    : rows.contains { $0.container != nil && Self.speaksDatabaseProtocol($0) }
             )
         }
         for (port, identity) in listeners {
@@ -154,12 +187,18 @@ final class HealthMonitor {
         for port in ports { pending[port] = request }
         return Task { [weak self] in
             guard let self else { return }
-            let check = probe ?? HealthProbe().probe
+            let injected = probe
+            let network = HealthProbe()
+            let check: @Sendable (Int, Set<String>) async -> HealthReport = { port, addresses in
+                if let injected { return await injected(port) }
+                return await network.probe(port: port, addresses: addresses)
+            }
             let changed = await withTaskGroup(of: Bool.self) { group in
                 for port in ports.sorted() {
                     group.addTask {
                         await self.checkPort(port, request: request, probe: check) {
-                            grouped[port]?.allSatisfy { !self.canProbe($0) || isIgnored($0) } == true
+                            let visible = grouped[port, default: []].filter { self.canProbe($0) && !isIgnored($0) }
+                            return visible.isEmpty ? nil : Set(visible.flatMap(\.addresses))
                         }
                     }
                 }
@@ -175,8 +214,8 @@ final class HealthMonitor {
     private func checkPort(
         _ port: Int,
         request: Request,
-        probe: @Sendable (Int) async -> HealthReport,
-        isIgnored: @MainActor () -> Bool
+        probe: @Sendable (Int, Set<String>) async -> HealthReport,
+        addresses: @MainActor () -> Set<String>?
     ) async -> Bool {
         while availableSlots == 0 {
             await withCheckedContinuation { waiting.append($0) }
@@ -188,16 +227,19 @@ final class HealthMonitor {
         defer { if pending[port] == request { pending[port] = nil } }
         guard !Task.isCancelled else { return false }
         // Ignore rules can change while a port waits behind slower listeners.
-        if isIgnored() {
+        guard let addresses = addresses() else {
             reports[port] = nil
             return false
         }
         availableSlots -= 1
-        var report = await probe(port)
+        var report = await probe(port, addresses)
         availableSlots += 1
         guard pending[port] == request, !Task.isCancelled else { return false }
-        // Only the first observation can earn a startup retry.
-        if reports[port] != nil { report.retryAfterClose = nil }
+        // Each run of silent closes earns one scheduled retry. A manual check in the
+        // meantime leaves it owed, or refreshing during startup would make it final.
+        if report.retryAfterClose == true, let owed = reports[port]?.retryAfterClose {
+            report.retryAfterClose = owed && request.manual
+        }
         reports[port] = report
         return true
     }

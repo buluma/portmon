@@ -234,8 +234,8 @@ They're kept. The preference keys haven't changed since the first release.
 ### Does it slow my machine down?
 
 It scans every 15 seconds while the panel is closed and every 2 seconds while it's open, and
-the scan runs off the main thread. Health checks happen once per port rather than on every
-scan. Page previews render only for a row you expand, on demand.
+the scan runs off the main thread. Health checks run at most once a minute per listener rather
+than on every scan. Page previews render only for a row you expand, on demand.
 
 ## License
 

@@ -28,6 +28,80 @@ private actor ProbeGate {
     func count() -> Int { calls }
 }
 
+private actor Replies {
+    private var queue: [HealthReport]
+    init(_ queue: [HealthReport]) { self.queue = queue }
+    /// Repeats the last reply once the rest are used.
+    func next() -> HealthReport { queue.count > 1 ? queue.removeFirst() : queue[0] }
+}
+
+/// Answers every connection on one loopback address with fixed bytes.
+private final class LoopbackFixture: @unchecked Sendable {
+    let port: Int
+    private let lock = NSLock()
+    private var descriptor: Int32
+
+    init(family: Int32, port requested: Int = 0, reply: String) throws {
+        let listener = socket(family, SOCK_STREAM, 0)
+        var yes: Int32 = 1
+        setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var storage = sockaddr_storage()
+        let isIPv6 = family == AF_INET6
+        var length = socklen_t(isIPv6 ? MemoryLayout<sockaddr_in6>.size : MemoryLayout<sockaddr_in>.size)
+        let bound = withUnsafeMutablePointer(to: &storage) { pointer -> Bool in
+            if isIPv6 {
+                pointer.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) {
+                    $0.pointee.sin6_len = UInt8(length)
+                    $0.pointee.sin6_family = sa_family_t(AF_INET6)
+                    $0.pointee.sin6_port = in_port_t(requested).bigEndian
+                    $0.pointee.sin6_addr = in6addr_loopback
+                }
+            } else {
+                pointer.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                    $0.pointee.sin_len = UInt8(length)
+                    $0.pointee.sin_family = sa_family_t(AF_INET)
+                    $0.pointee.sin_port = in_port_t(requested).bigEndian
+                    $0.pointee.sin_addr.s_addr = INADDR_LOOPBACK.bigEndian
+                }
+            }
+            return pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(listener, $0, length) == 0 && listen(listener, 16) == 0 && getsockname(listener, $0, &length) == 0
+            }
+        }
+        guard bound else {
+            close(listener)
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        // The port sits at the same offset in both address families.
+        port = withUnsafePointer(to: &storage) {
+            $0.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { Int(in_port_t(bigEndian: $0.pointee.sin_port)) }
+        }
+        descriptor = listener
+        Thread.detachNewThread {
+            while true {
+                let client = accept(listener, nil, nil)
+                guard client >= 0 else { return }
+                var enabled: Int32 = 1
+                setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size))
+                var buffer = [UInt8](repeating: 0, count: 2048)
+                _ = recv(client, &buffer, buffer.count, 0)
+                let bytes = Array(reply.utf8)
+                _ = send(client, bytes, bytes.count, 0)
+                close(client)
+            }
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard descriptor >= 0 else { return }
+        shutdown(descriptor, SHUT_RDWR)
+        close(descriptor)
+        descriptor = -1
+    }
+}
+
 @MainActor
 final class HealthMonitorOrderingTests: XCTestCase {
     func testLargeRefreshPublishesOnceAfterAllBatches() async {
@@ -216,7 +290,7 @@ final class HealthCheckScheduleTests: XCTestCase {
 
     func testDatabaseHTTPAndNativePortsUseContainerMapping() {
         for (image, port) in [("elasticsearch:8", 9200), ("clickhouse/clickhouse-server", 8123),
-                              ("influxdb", 8086), ("cockroachdb/cockroach", 8080), ("surrealdb", 8000),
+                              ("clickhouse:24", 8123), ("influxdb", 8086), ("cockroachdb/cockroach", 8080), ("surrealdb", 8000),
                               ("postgres-exporter", 5432)] {
             let row = dockerEntry(image, port: port)
             XCTAssertTrue(HealthMonitor.needsHealthCheck(row, report: nil, now: now), image)
@@ -225,7 +299,9 @@ final class HealthCheckScheduleTests: XCTestCase {
         for (image, port) in [("elasticsearch:8", 9300), ("clickhouse-server", 9000), ("cockroach", 26257),
                               ("bitnami/postgresql:16", 5432), ("bitnami/mongodb", 27017), ("postgis/postgis", 5432),
                               ("timescale/timescaledb", 5432), ("pgvector/pgvector:pg16", 5432),
-                              ("percona", 3306), ("valkey/valkey", 6379)] {
+                              ("percona", 3306), ("valkey/valkey", 6379), ("mysql/mysql-server:8.0", 3306),
+                              ("mongodb/mongodb-community-server", 27017), ("timescale/timescaledb-ha:pg16", 5432),
+                              ("percona/percona-server", 3306), ("redis/redis-stack-server", 6379), ("clickhouse:24", 9000)] {
             let row = dockerEntry(image, port: port)
             XCTAssertFalse(HealthMonitor.needsHealthCheck(row, report: nil, now: now), image)
             XCTAssertFalse(HealthMonitor.needsHealthCheck(row, report: nil, now: now, manual: true), image)
@@ -235,7 +311,8 @@ final class HealthCheckScheduleTests: XCTestCase {
     func testDatabaseExclusionDoesNotSuppressSharedDevServer() async {
         let db = dockerEntry("postgres", port: 5432)
         let node = entry(command: "node")
-        let missing = ServerEntry(port: db.port, pids: db.pids, command: db.command, user: "test", addresses: ["*"])
+        var missing = ServerEntry(port: db.port, pids: db.pids, command: db.command, user: "test", addresses: ["*"])
+        missing.containerLookupFailed = true
         let monitor = HealthMonitor { _ in HealthReport(state: .healthy, checkedAt: Date()) }
         await monitor.update([db, node], reason: .poll) {}?.value
         XCTAssertEqual(monitor.report(for: db.port)?.state, .healthy)
@@ -280,7 +357,9 @@ final class HealthCheckScheduleTests: XCTestCase {
             ))
         }
         XCTAssertNil(monitor.update([container("db", image: "postgres:16")], reason: .poll) {})
-        XCTAssertNil(monitor.update([entry(command: "com.docker.backend")], reason: .manual) {})
+        var missing = entry(command: "com.docker.backend")
+        missing.containerLookupFailed = true
+        XCTAssertNil(monitor.update([missing], reason: .manual) {})
         let replacement = monitor.update([container("metrics", image: "postgres-exporter:1")], reason: .poll) {}
         XCTAssertNotNil(replacement)
         await replacement?.value
@@ -298,7 +377,8 @@ final class HealthCheckScheduleTests: XCTestCase {
         await monitor.update([docker("a")], reason: .poll) {}?.value
         XCTAssertEqual(monitor.report(for: 55418)?.pageTitle, "API")
         XCTAssertNil(monitor.update([docker("a")], reason: .poll) {})
-        let missing = entry(command: "com.docker.backend")
+        var missing = entry(command: "com.docker.backend")
+        missing.containerLookupFailed = true
         XCTAssertNil(monitor.update([missing], reason: .poll) {})
         XCTAssertEqual(monitor.report(for: 55418)?.pageTitle, "API")
         XCTAssertNil(monitor.update([docker("a")], reason: .poll) {})
@@ -326,6 +406,110 @@ final class HealthCheckScheduleTests: XCTestCase {
         await retry?.value
         XCTAssertNil(monitor.update([listener], reason: .poll) {})
         XCTAssertNotNil(monitor.report(for: listener.port))
+    }
+
+    private func silentClose() -> HealthReport {
+        var report = HealthReport(state: .nonHTTP, checkedAt: Date().addingTimeInterval(-61))
+        report.retryAfterClose = true
+        return report
+    }
+
+    func testManualRefreshDoesNotUseUpTheStartupRetry() async {
+        let listener = entry(command: "node")
+        let closed = silentClose()
+        let monitor = HealthMonitor { _ in closed }
+        await monitor.update([listener], reason: .poll) {}?.value
+        await monitor.update([listener], reason: .manual) {}?.value
+        let retry = monitor.update([listener], reason: .poll) {}
+        XCTAssertNotNil(retry)
+        await retry?.value
+        XCTAssertNil(monitor.update([listener], reason: .poll) {})
+        await monitor.update([listener], reason: .manual) {}?.value
+        XCTAssertNil(monitor.update([listener], reason: .poll) {}, "A used retry must stay used")
+    }
+
+    func testSilentCloseAfterAnotherReadingIsRetried() async {
+        for state in [HealthState.healthy, .hung, .refused] {
+            let listener = entry(command: "node")
+            let replies = Replies([HealthReport(state: state, checkedAt: Date().addingTimeInterval(-61)), silentClose()])
+            let monitor = HealthMonitor { _ in await replies.next() }
+            await monitor.update([listener], reason: .poll) {}?.value
+            await monitor.update([listener], reason: .poll) {}?.value
+            XCTAssertEqual(monitor.report(for: listener.port)?.state, .nonHTTP)
+            let retry = monitor.update([listener], reason: .poll) {}
+            XCTAssertNotNil(retry, "\(state)")
+            await retry?.value
+            XCTAssertNil(monitor.update([listener], reason: .poll) {}, "\(state)")
+        }
+    }
+
+    func testUnmappedContainerDoesNotInheritDatabaseStatus() async {
+        let monitor = HealthMonitor { _ in HealthReport(state: .healthy, checkedAt: Date()) }
+        XCTAssertNil(monitor.update([dockerEntry("clickhouse/clickhouse-server", port: 9000)], reason: .poll) {})
+        // docker ps answered, but gave no mapping for this port.
+        let unmapped = ServerEntry(port: 55418, pids: [84], command: "com.docker.backend", user: "test", addresses: ["*"])
+        let check = monitor.update([unmapped], reason: .poll) {}
+        XCTAssertNotNil(check)
+        await check?.value
+        XCTAssertEqual(monitor.report(for: unmapped)?.state, .healthy)
+    }
+
+    func testDatabaseRowsReportNonHTTPWithoutBeingProbed() async {
+        let monitor = HealthMonitor { _ in HealthReport(state: .healthy, checkedAt: Date()) }
+        let database = dockerEntry("postgres:16", port: 5432)
+        let node = entry(command: "node")
+        XCTAssertNil(monitor.update([database], reason: .manual) {})
+        XCTAssertEqual(monitor.report(for: database)?.state, .nonHTTP)
+        XCTAssertNil(monitor.report(for: database)?.checkedAt, "Nothing was checked")
+        XCTAssertEqual(monitor.report(for: entry(command: "postgres"))?.state, .nonHTTP)
+        XCTAssertNil(monitor.report(for: entry(command: "rapportd")))
+
+        await monitor.update([database, node], reason: .poll) {}?.value
+        XCTAssertEqual(monitor.report(for: database)?.state, .nonHTTP)
+        XCTAssertEqual(monitor.report(for: node)?.state, .healthy)
+
+        var missing = ServerEntry(port: 55418, pids: [84], command: "com.docker.backend", user: "test", addresses: ["*"])
+        missing.containerLookupFailed = true
+        XCTAssertNil(monitor.update([missing], reason: .poll) {})
+        XCTAssertEqual(monitor.report(for: missing)?.state, .nonHTTP)
+    }
+
+    func testNativeDatabasesAreCheckedOnTheirHTTPPorts() {
+        func native(_ command: String, _ port: Int) -> ServerEntry {
+            ServerEntry(port: port, pids: [42], command: command, user: "test", addresses: ["127.0.0.1"])
+        }
+        for (command, port) in [("influxd", 8086), ("clickhouse", 8123), ("cockroach", 8080), ("surreal", 8000), ("elasticsearch", 9200)] {
+            XCTAssertTrue(HealthMonitor.needsHealthCheck(native(command, port), report: nil, now: now), command)
+        }
+        for (command, port) in [("clickhouse", 9000), ("cockroach", 26257), ("elasticsearch", 9300), ("mysqld", 3306), ("redis-server", 6379)] {
+            XCTAssertFalse(HealthMonitor.needsHealthCheck(native(command, port), report: nil, now: now, manual: true), command)
+        }
+    }
+
+    func testProbeUsesTheEligibleRowsOwnLoopback() async throws {
+        let database = try LoopbackFixture(family: AF_INET, reply: "E not http")
+        defer { database.stop() }
+        let web = try LoopbackFixture(family: AF_INET6, port: database.port, reply: "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+        defer { web.stop() }
+        let container = DockerContainer(
+            id: "db", name: "db", image: "postgres:16", composeProject: nil, composeService: nil,
+            workingDirectory: nil, hostPort: database.port, containerPort: 5432
+        )
+        let postgres = ServerEntry(port: database.port, pids: [84], command: "com.docker.backend", user: "test", addresses: ["*"], container: container)
+        let vite = ServerEntry(port: database.port, pids: [42], command: "node", user: "test", addresses: ["[::1]"])
+        let monitor = HealthMonitor()
+        await monitor.update([postgres, vite], reason: .poll) {}?.value
+        XCTAssertEqual(monitor.report(for: vite)?.state, .healthy)
+        XCTAssertEqual(monitor.report(for: vite)?.statusCode, 204)
+
+        // The reverse: a server on 127.0.0.1 must not borrow the answer on ::1.
+        let v4Only = await HealthProbe().probe(port: database.port, addresses: ["127.0.0.1"])
+        XCTAssertEqual(v4Only.state, .nonHTTP)
+        database.stop()
+        let refused = await HealthProbe().probe(port: database.port, addresses: ["127.0.0.1"])
+        XCTAssertEqual(refused.state, .refused)
+        let wildcard = await HealthProbe().probe(port: database.port, addresses: ["*"])
+        XCTAssertEqual(wildcard.state, .healthy)
     }
 
     func testPortWithoutAReportIsChecked() {

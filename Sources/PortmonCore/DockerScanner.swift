@@ -28,8 +28,10 @@ public enum DockerScanner {
 
     // MARK: - Listing
 
-    static func containersByHostPort() -> [Int: DockerContainer] {
-        guard let docker = executablePath() else { return [:] }
+    /// nil when Docker couldn't be asked. An empty answer means nothing is published,
+    /// and callers must not mistake a timeout for that.
+    static func containersByHostPort() -> [Int: DockerContainer]? {
+        guard let docker = executablePath() else { return nil }
 
         let format = [
             "{{.ID}}",
@@ -41,7 +43,7 @@ public enum DockerScanner {
             "{{.Label \"com.docker.compose.project.working_dir\"}}"
         ].joined(separator: "\t")
 
-        guard let output = run(docker, ["ps", "--format", format]) else { return [:] }
+        guard let output = run(docker, ["ps", "--format", format]) else { return nil }
 
         return parse(output)
     }

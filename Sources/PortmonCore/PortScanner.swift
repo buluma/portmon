@@ -15,10 +15,19 @@ public struct PortScanner: Sendable {
         let needsDocker = snapshots.contains { $0.command.lowercased() == "com.docker.backend" }
         let containersByHostPort = needsDocker ? DockerScanner.containersByHostPort() : [:]
 
+        return Self.entries(for: snapshots, metadataByPID: metadataByPID, containersByHostPort: containersByHostPort)
+    }
+
+    /// `containersByHostPort` is nil when Docker couldn't be asked.
+    static func entries(
+        for snapshots: [ProcessSnapshot],
+        metadataByPID: [Int32: ProjectMetadata],
+        containersByHostPort: [Int: DockerContainer]?
+    ) -> [ServerEntry] {
         let entries = snapshots.flatMap { snapshot in
             snapshot.ports.map { port, addresses in
                 let container = snapshot.command.lowercased() == "com.docker.backend"
-                    ? containersByHostPort[port]
+                    ? containersByHostPort?[port]
                     : nil
 
                 return ServerEntry(
@@ -33,7 +42,13 @@ public struct PortScanner: Sendable {
             }
         }
 
-        return Self.coalesced(entries).sorted(by: Self.byPortThenPID)
+        var merged = coalesced(entries).sorted(by: byPortThenPID)
+        if containersByHostPort == nil {
+            for index in merged.indices where merged[index].command.lowercased() == "com.docker.backend" {
+                merged[index].containerLookupFailed = true
+            }
+        }
+        return merged
     }
 
     // MARK: - lsof

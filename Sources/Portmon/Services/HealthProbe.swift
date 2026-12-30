@@ -27,7 +27,13 @@ final class HealthProbe: Sendable {
 
     deinit { context.invalidate() }
 
-    func probe(port: Int) async -> HealthReport {
+    /// `addresses` are the ones the server itself is bound to. Another process can hold
+    /// the same port on the other loopback, and its answer must not be taken for this one's.
+    func probe(port: Int, addresses: Set<String>) async -> HealthReport {
+        if let only = Loopback.only(in: addresses) {
+            return await Self.probe(port: port, loopback: only, context: context)
+        }
+
         let report = await Self.probe(port: port, loopback: .v4, context: context)
         guard report.state == .refused else { return report }
 
@@ -337,6 +343,14 @@ private enum Loopback: Sendable {
         case .v4: return "127.0.0.1"
         case .v6: return "[::1]"
         }
+    }
+
+    /// The single loopback these addresses can answer on, or nil when it could be either.
+    /// `lsof` prints `*` for both IPv4 and IPv6 wildcards.
+    static func only(in addresses: Set<String>) -> Loopback? {
+        if addresses == ["127.0.0.1"] { return .v4 }
+        if addresses == ["[::1]"] { return .v6 }
+        return nil
     }
 
     var family: Int32 {
