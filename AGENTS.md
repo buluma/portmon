@@ -216,7 +216,7 @@ swift run portmon            # run from source (no bundle: previews and login it
 swift run portmon --list     # scan and print as TSV — fastest way to check detection
 swift test                   # pure-logic tests
 make build                   # build dist/Portmon.app
-make publish-local           # build, sign, install to ~/Applications, relaunch
+make publish-local           # build, sign, install to /Applications, relaunch
 make dmg                     # drag-install DMG
 ```
 
@@ -290,6 +290,8 @@ downloader actually gets.
 **The update feed is `appcast.xml` on the latest GitHub release.** Installed copies read `releases/latest/download/appcast.xml`, which GitHub redirects to the newest release that isn't a draft or pre-release. A latest release without that file breaks update checks for everyone. The feed URL is baked into every build's Info.plist and cannot move afterwards without orphaning everyone on an older version, so it defaults in `build-app.sh` rather than being passed per release. (It also means the repo has to stay public.)
 
 **Every build that people run must be signed with the "Portmon Signing" identity.** macOS ties permissions such as Automation to the signature, and an ad-hoc one changes with every build, so one ad-hoc release makes everyone grant them again. `scripts/create-signing-identity.sh` creates the identity in the login keychain and stores the same one in the `SIGNING_IDENTITY_P12` and `SIGNING_IDENTITY_PASSWORD` Actions secrets. The release fails without them. It is Portmon's own rather than shared with other apps, because a leaked identity lets someone sign as every app that uses it. It uses the hardened runtime, so other processes can't inject a library and borrow those permissions. A self-signed app has no Team ID, so without `Resources/SelfSigned.entitlements` library validation refuses to load Sparkle and the app exits on launch. Never add `allow-dyld-environment-variables` there.
+
+**Local builds carry the latest release's build number.** Sparkle compares only that number, so `install-local.sh` reads it from the feed and labels the build `x.y.z-local`. With a lower number the app would offer to replace the local build with the release.
 
 **0.3.4 to 0.3.6 can never update themselves.** They shipped with a feed URL on a `main` branch that doesn't exist, and with the public key of the project this one is derived from, whose private half we don't hold. Sparkle only accepts a new key from a build signed with the old one, or with a matching Developer ID, and these are ad-hoc signed. Their users have to download a newer version by hand once.
 

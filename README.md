@@ -183,7 +183,7 @@ swift run portmon-app        # run the app from source
 swift run portmon --list     # scan and print as TSV, no UI
 swift test                   # pure-logic tests
 make build                   # build dist/Portmon.app
-make publish-local           # build, sign, install to ~/Applications
+make publish-local           # build, sign, install to /Applications
 make dmg                     # drag-install DMG
 ```
 
