@@ -36,7 +36,8 @@ if [ -z "${VERSION:-}" ] || [ -z "${BUILD_NUMBER:-}" ]; then
         BASE_BUILD=""
     fi
 
-    if [ -z "$BASE_VERSION" ] || ! [[ "$BASE_BUILD" =~ ^[0-9]+$ ]]; then
+    # Both end up in Info.plist, so nothing but a plain version may come from the network.
+    if ! [[ "$BASE_VERSION" =~ ^[0-9]+(\.[0-9]+)*(-local)?$ && "$BASE_BUILD" =~ ^[0-9]+$ ]]; then
         echo "error: couldn't find the latest release's version. Set VERSION and BUILD_NUMBER." >&2
         exit 1
     fi
