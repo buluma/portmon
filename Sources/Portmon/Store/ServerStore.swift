@@ -768,6 +768,7 @@ final class ServerStore {
 
     func restart(_ row: ServerRowModel) {
         guard
+            canRestart(row),
             let path = row.entry.path,
             let command = AppLauncher.devCommand(for: path)
         else {
@@ -791,8 +792,10 @@ final class ServerStore {
         }
     }
 
+    /// Never for a container. Its Compose directory can hold a `package.json`, but the dev
+    /// command would start a second copy on the host, and the only process is Docker's own.
     func canRestart(_ row: ServerRowModel) -> Bool {
-        guard let path = row.entry.path else { return false }
+        guard row.entry.container == nil, let path = row.entry.path else { return false }
         return AppLauncher.devCommand(for: path) != nil
     }
 

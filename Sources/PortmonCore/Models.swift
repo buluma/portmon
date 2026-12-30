@@ -354,9 +354,14 @@ public struct ServerEntry: Identifiable, Codable, Hashable, Sendable {
         return .other
     }
 
+    /// Docker's own process holds this port, whichever container is behind it.
+    public var isDockerBackend: Bool {
+        command.lowercased() == "com.docker.backend"
+    }
+
     /// Docker holds this port, but nothing says which container is behind it.
     public var isUnidentifiedContainer: Bool {
-        container == nil && command.lowercased() == "com.docker.backend"
+        container == nil && isDockerBackend
     }
 
     public var state: EntryState {

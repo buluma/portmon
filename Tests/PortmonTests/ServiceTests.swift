@@ -217,6 +217,33 @@ final class DockerBackendKillTests: XCTestCase {
         XCTAssertTrue(docker.isRunning)
     }
 
+    func testRestartingAnIdentifiedContainerNeverSignalsDocker() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try #"{"scripts":{"dev":"vite"}}"#.write(to: dir.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+        let docker = try startProcess()
+        defer { docker.terminate() }
+        let container = DockerContainer(
+            id: "web", name: "web", image: "node:22", composeProject: "shop", composeService: "web",
+            workingDirectory: dir.path, hostPort: 3000, containerPort: 3000
+        )
+        let row = ServerRowModel(entry: ServerEntry(
+            port: 3000, pids: [docker.processIdentifier], command: "com.docker.backend", user: "test",
+            addresses: ["*"], container: container
+        ), related: [])
+        let store = ServerStore(scan: { [] }, useSnapshots: false, observeSystem: false)
+
+        XCTAssertNotNil(AppLauncher.devCommand(for: dir.path))
+        XCTAssertEqual(row.killablePIDs, [])
+        XCTAssertFalse(store.canRestart(row))
+        // Going further with a live pid would stop it and open a terminal.
+        guard row.killablePIDs.isEmpty else { return }
+        store.restart(row)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(docker.isRunning)
+    }
+
     func testBulkKillSkipsDockerAndStopsTheRest() async throws {
         let docker = try startProcess()
         let node = try startProcess()
