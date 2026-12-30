@@ -13,11 +13,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The same certificate every time, or macOS drops the app's permissions on update.
+      - name: Import the signing identity
+        env:
+          IDENTITY_P12: ${{ secrets.SIGNING_IDENTITY_P12 }}
+          IDENTITY_PASSWORD: ${{ secrets.SIGNING_IDENTITY_PASSWORD }}
+        run: |
+          [ -n "$IDENTITY_P12" ] && [ -n "$IDENTITY_PASSWORD" ] || { echo "::error::the SIGNING_IDENTITY secrets are not set"; exit 1; }
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          printf '%s' "$IDENTITY_P12" | base64 -d > "$RUNNER_TEMP/identity.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -t 3600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/identity.p12" -k "$KEYCHAIN" -P "$IDENTITY_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+          rm "$RUNNER_TEMP/identity.p12"
+          echo "SIGN_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+
       - name: Build app and DMG
         env:
           VERSION: ${{ github.ref_name }}
           RUN_NUMBER: ${{ github.run_number }}
-          SIGN_IDENTITY: '-'
+          SIGN_IDENTITY: Portmon Signing
         run: |
           VERSION="${VERSION#v}" BUILD_NUMBER="$((7 + RUN_NUMBER))" SIGN_IDENTITY="$SIGN_IDENTITY" ./scripts/build-app.sh
           VERSION="${VERSION#v}" APP_NAME=Portmon EXECUTABLE_NAME=portmon SKIP_BUILD=1 ./scripts/build-dmg.sh

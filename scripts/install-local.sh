@@ -9,6 +9,12 @@ INSTALL_DIR="${INSTALL_DIR:-$HOME/Applications}"
 INSTALLED_APP="$INSTALL_DIR/$APP_NAME.app"
 ENABLE_LOGIN="${ENABLE_LOGIN:-1}"
 
+# The identity releases are signed with, so macOS keeps the app's permissions when a local
+# build replaces a release or the other way round. Without it the build is ad-hoc signed.
+if [ -z "${SIGN_IDENTITY:-}" ] && security find-certificate -c "Portmon Signing" >/dev/null 2>&1; then
+    export SIGN_IDENTITY="Portmon Signing"
+fi
+
 "$ROOT/scripts/build-app.sh"
 
 mkdir -p "$INSTALL_DIR"

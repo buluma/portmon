@@ -70,15 +70,27 @@ SPARKLE_FRAMEWORK="$(find "$ROOT/.build/artifacts" -name "Sparkle.framework" -ty
 
 # Hardened runtime enforces library validation, which requires every loaded
 # framework to share the app's Team ID. Ad-hoc signatures have no Team ID, so
-# enabling it on a local build makes the app refuse to load Sparkle at all. It's
-# only needed for notarization, which requires a real identity anyway.
+# enabling it on a local build makes the app refuse to load Sparkle at all.
+#
+# A self-signed app has no Team ID either, but it keeps its permissions across builds, so
+# it needs the runtime: without it any local process can inject a library and use them.
+# Its entitlements lift library validation only, and keep Automation working.
 SIGN_FLAGS=(--force)
+APP_SIGN_FLAGS=()
 if [ "$SIGN_IDENTITY" != "-" ]; then
-  SIGN_FLAGS+=(--options runtime --timestamp)
+  SIGN_FLAGS+=(--options runtime)
+  if [[ "$SIGN_IDENTITY" == "Developer ID"* ]]; then
+    SIGN_FLAGS+=(--timestamp)
+  else
+    APP_SIGN_FLAGS+=(--entitlements "$ROOT/Resources/SelfSigned.entitlements")
+  fi
+fi
+if [ -n "${SIGN_KEYCHAIN:-}" ]; then
+  SIGN_FLAGS+=(--keychain "$SIGN_KEYCHAIN")
 fi
 
 sign () {
-  codesign "${SIGN_FLAGS[@]}" --sign "$SIGN_IDENTITY" "$1"
+  codesign "${SIGN_FLAGS[@]}" "${@:2}" --sign "$SIGN_IDENTITY" "$1"
 }
 
 if [ -n "$SPARKLE_FRAMEWORK" ]; then
@@ -233,7 +245,7 @@ if [ -f "$RESOURCES_DIR/AppIcon.icns" ] && [ -f "$RESOURCES_DIR/Assets.car" ]; t
 fi
 
 # The app signs last, once everything nested inside it is already signed.
-sign "$APP_DIR"
+sign "$APP_DIR" ${APP_SIGN_FLAGS[@]+"${APP_SIGN_FLAGS[@]}"}
 
 echo "Built $APP_DIR"
 echo "  version $VERSION ($BUILD_NUMBER), bundle $BUNDLE_ID, signed by ${SIGN_IDENTITY}"
