@@ -69,12 +69,15 @@ strip -x "$MACOS_DIR/$EXECUTABLE_NAME"
 SPARKLE_FRAMEWORK="$(find "$ROOT/.build/artifacts" -name "Sparkle.framework" -type d -path "*macos*" -print -quit)"
 
 # Hardened runtime enforces library validation, which requires every loaded
-# framework to share the app's Team ID. Ad-hoc signatures have no Team ID, so
-# enabling it on a local build makes the app refuse to load Sparkle at all. It's
-# only needed for notarization, which requires a real identity anyway.
+# framework to share the app's Team ID. Ad-hoc and self-signed signatures have no
+# Team ID, so enabling it on those makes the app refuse to load Sparkle at all. It's
+# only needed for notarization, which requires a Developer ID anyway.
 SIGN_FLAGS=(--force)
-if [ "$SIGN_IDENTITY" != "-" ]; then
+if [[ "$SIGN_IDENTITY" == "Developer ID"* ]]; then
   SIGN_FLAGS+=(--options runtime --timestamp)
+fi
+if [ -n "${SIGN_KEYCHAIN:-}" ]; then
+  SIGN_FLAGS+=(--keychain "$SIGN_KEYCHAIN")
 fi
 
 sign () {

@@ -141,7 +141,8 @@ checkable.
 requests are to your own localhost ports, to GitHub to check for updates, and to Cloudflare if you
 explicitly share one.
 
-**Ad-hoc signed by GitHub Actions.** This lets macOS verify the bundle structure, but it is not
+**Self-signed by GitHub Actions.** This lets macOS verify the bundle structure and recognise updates
+as the same app, so they keep the permissions you granted. It is not
 Apple Developer ID signing or notarization. Version tags (`v*`) automatically produce a DMG and
 SHA-256 checksum file on the GitHub release. First verify the downloaded DMG against its published
 checksum asset:
