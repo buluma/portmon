@@ -20,6 +20,7 @@ struct DetailCard: View {
         VStack(alignment: .leading, spacing: Theme.Space.comfy) {
             if shouldShowPreview {
                 previewSection
+                    .task(id: entry.id) { await loadPreview() }
             }
 
             if let path = entry.displayPath {
@@ -61,13 +62,6 @@ struct DetailCard: View {
             RoundedRectangle(cornerRadius: Theme.Radius.card)
                 .fill(Theme.Colour.chipFill.opacity(0.6))
         )
-        .task(id: entry.id) {
-            // Expanding a row is the one moment worth re-checking: the reading in
-            // the card should be current, not whatever was true when the server
-            // first appeared in the list.
-            store.recheckHealth(for: entry)
-            await loadPreview()
-        }
     }
 
     // MARK: Preview
@@ -79,7 +73,7 @@ struct DetailCard: View {
     /// for anything that could serve HTTP keeps the card still.
     private var shouldShowPreview: Bool {
         guard store.previewsEnabled else { return false }
-        guard entry.kind != .database, entry.kind != .system else { return false }
+        guard store.canProbe(entry) else { return false }
         return entry.health?.state != .nonHTTP
     }
 
@@ -224,6 +218,15 @@ struct DetailCard: View {
     private func healthRow(_ health: HealthReport) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.tight) {
             statusLine(health)
+
+            if let checkedAt = health.checkedAt {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    Text("Checked \(Format.uptime(context.date.timeIntervalSince(checkedAt))) ago")
+                        .font(Theme.Typography.meta)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+            }
 
             if health.state == .healthy, let title = health.pageTitle {
                 Text("“\(title)”")

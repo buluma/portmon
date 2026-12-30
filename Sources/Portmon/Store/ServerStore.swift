@@ -81,7 +81,15 @@ final class ServerStore {
     }
 
     var healthProbeEnabled: Bool = Preferences.healthProbeEnabled {
-        didSet { Preferences.healthProbeEnabled = healthProbeEnabled }
+        didSet {
+            Preferences.healthProbeEnabled = healthProbeEnabled
+            if !healthProbeEnabled {
+                healthMonitor.clear()
+                applyHealth(to: &entries)
+                inputsChanged()
+                if persistSnapshots { SnapshotCache.save(entries) }
+            }
+        }
     }
 
     var reduceMotion: Bool = Preferences.reduceMotion {
@@ -112,12 +120,13 @@ final class ServerStore {
     @ObservationIgnored private let persistSnapshots: Bool
     @ObservationIgnored private let sampler = ProcessMetricsSampler()
     @ObservationIgnored private let gitInspector = GitInspector()
-    @ObservationIgnored private let healthProbe = HealthProbe()
+    @ObservationIgnored private let healthMonitor: HealthMonitor
     @ObservationIgnored private let tunnelService = TunnelService()
 
+    // A rescan can replace the scan task before a manual check has been scheduled.
+    @ObservationIgnored private var manualCheckPending = false
     @ObservationIgnored private var scanTask: Task<Void, Never>?
     @ObservationIgnored private var messageTask: Task<Void, Never>?
-    @ObservationIgnored private var probeTask: Task<Void, Never>?
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var isPanelOpen = false
 
@@ -125,26 +134,20 @@ final class ServerStore {
     /// scan confirms it, so a killed server doesn't flicker back into the list.
     @ObservationIgnored private var recentlyKilled: [Int: Date] = [:]
 
-    /// Health results, kept by port across scans.
-    ///
-    /// A scan produces entries with no health, so without this the probe would run
-    /// again every cycle — which is exactly what made the list flicker. A port is
-    /// checked when it first appears, periodically, and on explicit refresh. See
-    /// `needsHealthCheck` for the ports that are left alone after the first check.
-    @ObservationIgnored private var probeInFlight = false
-    @ObservationIgnored private var healthByPort: [Int: HealthReport] = [:]
-
     private static let openInterval: TimeInterval = 2
     private static let killGracePeriod: TimeInterval = 6
 
     init(
         scan: @escaping @Sendable () throws -> [ServerEntry] = { try PortScanner().scan() },
+        healthMonitor: HealthMonitor = HealthMonitor(),
         useSnapshots: Bool = true,
         observeSystem: Bool = true
     ) {
+        self.healthMonitor = healthMonitor
         self.scan = scan
         self.persistSnapshots = useSnapshots
         entries = useSnapshots ? SnapshotCache.load() : []
+        if !healthProbeEnabled { applyHealth(to: &entries) }
         isWarmStart = !entries.isEmpty
         rebuildDerived()
         if observeSystem { observeSleepWake() }
@@ -245,7 +248,7 @@ final class ServerStore {
     // MARK: - Polling
 
     func start() {
-        refresh(force: true)
+        refresh(.rescan)
         scheduleTimer()
     }
 
@@ -308,16 +311,15 @@ final class ServerStore {
         timer = nil
         scanTask?.cancel()
         scanTask = nil
+        healthMonitor.invalidatePending()
         isScanning = false
     }
 
     // MARK: - Scanning
 
-    func refresh(force: Bool = false) {
-        if isScanning && !force { return }
-
-        // An explicit refresh re-checks health; the automatic poll does not.
-        if force { healthByPort.removeAll() }
+    func refresh(_ reason: RefreshReason = .poll) {
+        if isScanning && reason == .poll { return }
+        if reason == .manual { manualCheckPending = true }
 
         scanTask?.cancel()
         scanTask = Task { [weak self] in
@@ -340,22 +342,15 @@ final class ServerStore {
             switch scanned.entries {
             case .success(let entries):
                 scanError = nil
-                await applyScan(entries)
+                await applyScan(entries, reason: reason)
             case .failure(let error):
                 scanError = error.localizedDescription
             }
         }
     }
 
-    private func applyScan(_ scanned: [ServerEntry]) async {
+    private func applyScan(_ scanned: [ServerEntry], reason: RefreshReason) async {
         var enriched = scanned
-        let previous = Dictionary(grouping: entries, by: \.port).mapValues { Set($0.flatMap(\.pids)) }
-        let current = Dictionary(grouping: scanned, by: \.port).mapValues { Set($0.flatMap(\.pids)) }
-        for (port, pids) in current where previous[port] != pids {
-            healthByPort.removeValue(forKey: port)
-            await healthProbe.invalidate(port: port)
-        }
-        guard !Task.isCancelled else { return }
 
         // Metrics for everything, since sorting by CPU needs the whole list.
         let pids = Array(Set(enriched.flatMap(\.pids)))
@@ -383,85 +378,33 @@ final class ServerStore {
             if let root = enriched[index].project?.path {
                 enriched[index].git = gitByRoot[root]
             }
-
-            enriched[index].health = healthByPort[enriched[index].port]
         }
 
         guard !Task.isCancelled else { return }
         pruneRecentlyKilled()
-        pruneHealth(keeping: Set(enriched.map(\.port)))
-        commit(enriched)
 
-        // Probing runs off the scan cycle, and refreshes stale results periodically.
-        //
-        // Awaiting it here made a scan outlast the 2s poll whenever a few servers
-        // were wedged, and re-checking known ports every cycle rewrote the list
-        // continuously.
-        guard healthProbeEnabled, !probeInFlight else { return }
-
-        let now = Date()
-        let unchecked = enriched.filter {
-            Self.needsHealthCheck($0, report: healthByPort[$0.port], now: now)
-        }
-
-        guard !unchecked.isEmpty else { return }
-
-        probeInFlight = true
-        probeTask = Task { [weak self] in
+        // Awaiting probes here made scans outlast the 2s poll for wedged servers.
+        let checkReason = manualCheckPending ? RefreshReason.manual : reason
+        manualCheckPending = false
+        healthMonitor.update(enriched, reason: checkReason, enabled: healthProbeEnabled, isIgnored: isIgnored) { [weak self] in
             guard let self else { return }
-            await self.probe(ports: unchecked.map(\.port))
-            self.probeInFlight = false
+            var updated = entries
+            applyHealth(to: &updated)
+            if updated != entries { commit(updated) }
         }
+        applyHealth(to: &enriched)
+        commit(enriched)
     }
 
-    /// Whether the automatic poll should probe this port now.
-    ///
-    /// A non-HTTP answer is final for as long as the process lives: `applyScan` drops the
-    /// report when the pids change. Asking again only makes the server log another failed
-    /// handshake, which is what Gradle daemons did every minute. Containers are the
-    /// exception, because Docker's process holds the port whichever container is behind it.
-    static func needsHealthCheck(_ entry: ServerEntry, report: HealthReport?, now: Date) -> Bool {
-        guard entry.kind != .system, entry.kind != .database else { return false }
-        if report?.state == .nonHTTP, entry.kind != .docker { return false }
-        return now.timeIntervalSince(report?.checkedAt ?? .distantPast) >= 60
+    func canProbe(_ entry: ServerEntry) -> Bool {
+        healthMonitor.canProbe(entry) && !isIgnored(entry)
     }
 
-    /// Re-checks a single port on demand — used when a row is expanded, so the card
-    /// shows something current rather than whatever was true when it first appeared.
-    func recheckHealth(for entry: ServerEntry) {
-        guard healthProbeEnabled else { return }
-
-        Task { [weak self] in
-            await self?.healthProbe.invalidate(port: entry.port)
-            await self?.probe(ports: [entry.port])
+    private func applyHealth(to entries: inout [ServerEntry]) {
+        for index in entries.indices {
+            let entry = entries[index]
+            entries[index].health = isIgnored(entry) ? nil : healthMonitor.report(for: entry)
         }
-    }
-
-    private func probe(ports: [Int]) async {
-        let original = Dictionary(grouping: entries, by: \.port).mapValues { Set($0.flatMap(\.pids)) }
-        let probed = await healthProbe.probe(ports: ports)
-        guard !Task.isCancelled, !probed.isEmpty else { return }
-        let current = Dictionary(grouping: entries, by: \.port).mapValues { Set($0.flatMap(\.pids)) }
-        var reports: [Int: HealthReport] = [:]
-        for (port, report) in probed {
-            if let before = original[port], before == current[port] {
-                reports[port] = report
-            } else {
-                await healthProbe.invalidate(port: port)
-            }
-        }
-        guard !Task.isCancelled, !reports.isEmpty else { return }
-        healthByPort.merge(reports) { _, new in new }
-
-        var updated = entries
-        for index in updated.indices {
-            if let report = reports[updated[index].port] {
-                updated[index].health = report
-            }
-        }
-
-        guard updated != entries else { return }
-        commit(updated)
     }
 
     // MARK: - CPU history
@@ -705,7 +648,7 @@ final class ServerStore {
             clearActionMessageLater()
         }
 
-        refresh(force: true)
+        refresh(.rescan)
     }
 
     private func clearActionMessageLater() {
@@ -729,10 +672,6 @@ final class ServerStore {
         }
     }
 
-    private func pruneHealth(keeping ports: Set<Int>) {
-        healthByPort = healthByPort.filter { ports.contains($0.key) }
-    }
-
     private func pruneRecentlyKilled() {
         let cutoff = Date().addingTimeInterval(-Self.killGracePeriod)
         recentlyKilled = recentlyKilled.filter { $0.value > cutoff }
@@ -750,7 +689,7 @@ final class ServerStore {
                 self?.actionMessage = "Could not stop the container."
                 self?.clearActionMessageLater()
             }
-            self?.refresh(force: true)
+            self?.refresh(.rescan)
         }
     }
 

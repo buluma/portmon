@@ -17,120 +17,30 @@ import Foundation
 ///
 /// `URLSession` collapses most of those into one opaque `URLError`, so a failed request
 /// is followed by a raw-socket exchange that looks at the bytes on the wire.
-actor HealthProbe {
-    /// How long a report stays good enough to hand back without re-probing.
-    private let ttl: TimeInterval
-
-    /// Probes in flight at once. Enough to keep a full port list quick, low enough that
-    /// a machine full of hung servers doesn't open thirty sockets at a time.
-    private static let maxInFlight = 8
-
+final class HealthProbe: Sendable {
     /// We only ever need the `<head>`; the cap stops a streaming endpoint from
     /// holding a probe open for the whole resource timeout.
     private static let maxBodyBytes = 64 * 1024
 
-    private struct CacheEntry {
-        let report: HealthReport
-        let storedAt: Date
-    }
+    // One session pair per refresh, shared by all ports in its sliding window.
+    private let context = Context(timeout: 1.5)
 
-    private var cache: [Int: CacheEntry] = [:]
-    private var versions: [Int: UInt64] = [:]
-    private var epoch: UInt64 = 0
-    private let probeOverride: (@Sendable (Int) async -> HealthReport)?
+    deinit { context.invalidate() }
 
-    init(ttl: TimeInterval = 10, probe: (@Sendable (Int) async -> HealthReport)? = nil) {
-        self.ttl = ttl
-        self.probeOverride = probe
-    }
-
-    // MARK: - Entry points
-
-    /// Probes many ports concurrently. Never throws; a failure is a `HealthReport` state.
-    func probe(ports: [Int], timeout: TimeInterval = 1.5) async -> [Int: HealthReport] {
-        let now = Date()
-        var results: [Int: HealthReport] = [:]
-        var pending: [Int] = []
-
-        for port in Set(ports) {
-            if let cached = cache[port], now.timeIntervalSince(cached.storedAt) < ttl {
-                results[port] = cached.report
-            } else {
-                pending.append(port)
-            }
+    /// `addresses` are the ones the server itself is bound to. Another process can hold
+    /// the same port on the other loopback, and its answer must not be taken for this one's.
+    func probe(port: Int, addresses: Set<String>) async -> HealthReport {
+        if let only = Loopback.only(in: addresses) {
+            return await Self.probe(port: port, loopback: only, context: context)
         }
 
-        guard !pending.isEmpty else { return results }
-        pending.sort()
-        let pendingVersions = Dictionary(uniqueKeysWithValues: pending.map { ($0, versions[$0, default: 0]) })
-        let pendingEpoch = epoch
-        let probeOverride = self.probeOverride
-
-        let context = Context(timeout: timeout)
-        defer { context.invalidate() }
-
-        let probed = await withTaskGroup(of: (Int, HealthReport).self) { group in
-            var iterator = pending.makeIterator()
-            var started = 0
-
-            while started < Self.maxInFlight, let port = iterator.next() {
-                group.addTask {
-                    if let probeOverride { return (port, await probeOverride(port)) }
-                    return (port, await Self.probe(port: port, context: context))
-                }
-                started += 1
-            }
-
-            var collected: [Int: HealthReport] = [:]
-
-            while let (port, report) = await group.next() {
-                collected[port] = report
-
-                if let next = iterator.next() {
-                    group.addTask {
-                        if let probeOverride { return (next, await probeOverride(next)) }
-                        return (next, await Self.probe(port: next, context: context))
-                    }
-                }
-            }
-
-            return collected
-        }
-
-        let storedAt = Date()
-
-        for (port, report) in probed {
-            if epoch == pendingEpoch && versions[port, default: 0] == pendingVersions[port] {
-                cache[port] = CacheEntry(report: report, storedAt: storedAt)
-            }
-            results[port] = report
-        }
-
-        return results
-    }
-
-    /// Drops the cached report for one port so the next probe hits the wire.
-    /// Call this after a restart or a kill.
-    func invalidate(port: Int) {
-        versions[port, default: 0] &+= 1
-        cache.removeValue(forKey: port)
-    }
-
-    func invalidateAll() {
-        epoch &+= 1
-        cache.removeAll()
-    }
-
-    // MARK: - One port
-
-    private static func probe(port: Int, context: Context) async -> HealthReport {
-        let report = await probe(port: port, loopback: .v4, context: context)
+        let report = await Self.probe(port: port, loopback: .v4, context: context)
         guard report.state == .refused else { return report }
 
         // Vite, Astro and Next bind `localhost`, which on this machine resolves to `::1`
         // only. Nothing answers on 127.0.0.1 and the server is very much alive, so a
         // refusal is never the final answer until IPv6 has refused too.
-        let overIPv6 = await probe(port: port, loopback: .v6, context: context)
+        let overIPv6 = await Self.probe(port: port, loopback: .v6, context: context)
         return overIPv6.state == .refused ? report : overIPv6
     }
 
@@ -162,8 +72,12 @@ actor HealthProbe {
         case .closed:
             // Hung up without a byte. A TLS server that got plaintext often does exactly
             // this, so it is worth one HTTPS attempt before calling it non-HTTP.
-            return await secureAttempt(port: port, loopback: loopback, context: context)
-                ?? finished(HealthReport(state: .nonHTTP))
+            if let secure = await secureAttempt(port: port, loopback: loopback, context: context) {
+                return secure
+            }
+            var report = HealthReport(state: .nonHTTP)
+            report.retryAfterClose = true
+            return finished(report)
 
         case .reply(let data, let latency):
             if SocketExchange.looksLikeHTTP(data) {
@@ -429,6 +343,14 @@ private enum Loopback: Sendable {
         case .v4: return "127.0.0.1"
         case .v6: return "[::1]"
         }
+    }
+
+    /// The single loopback these addresses can answer on, or nil when it could be either.
+    /// `lsof` prints `*` for both IPv4 and IPv6 wildcards.
+    static func only(in addresses: Set<String>) -> Loopback? {
+        if addresses == ["127.0.0.1"] { return .v4 }
+        if addresses == ["[::1]"] { return .v6 }
+        return nil
     }
 
     var family: Int32 {

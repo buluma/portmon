@@ -120,6 +120,32 @@ final class DockerScannerTests: XCTestCase {
     }
 }
 
+final class ContainerLookupTests: XCTestCase {
+    private func backendEntry(containers: [Int: DockerContainer]?) -> ServerEntry? {
+        var backend = ProcessSnapshot()
+        backend.pid = 84
+        backend.command = "com.docker.backend"
+        backend.ports = [9000: ["*"]]
+        return PortScanner.entries(for: [backend], metadataByPID: [:], containersByHostPort: containers).first
+    }
+
+    func testOnlyAFailedLookupIsMarked() {
+        XCTAssertEqual(backendEntry(containers: nil)?.containerLookupFailed, true)
+        XCTAssertNotNil(backendEntry(containers: [:]))
+        XCTAssertNil(backendEntry(containers: [:])?.containerLookupFailed)
+    }
+
+    func testFailedLookupLeavesOtherProcessesUnmarked() {
+        var node = ProcessSnapshot()
+        node.pid = 42
+        node.command = "node"
+        node.ports = [3000: ["127.0.0.1"]]
+        let entry = PortScanner.entries(for: [node], metadataByPID: [:], containersByHostPort: nil).first
+        XCTAssertNotNil(entry)
+        XCTAssertNil(entry?.containerLookupFailed)
+    }
+}
+
 // MARK: - Search
 
 final class SearchTests: XCTestCase {

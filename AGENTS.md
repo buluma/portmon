@@ -71,12 +71,7 @@ server redraw as a full-height cliff every two seconds.
 **Only animate the list when it changes shape.** `commit()` compares row identities. A
 refresh that merely moved a number must not animate, or the list shimmers while you read it.
 
-**Health is checked at most once a minute per port, not per scan.** Results live in
-`healthByPort` across scans; re-probing every cycle rewrote the list continuously. A port
-that turns out not to speak HTTP isn't probed again until its pids change, except for Docker,
-whose pid outlives the container: each probe of a Gradle daemon makes it log failed
-handshakes. Probing also runs off the scan cycle — awaiting it made a scan outlast the poll
-interval whenever a few servers were wedged.
+**Automatic health checks run at most once a minute per listener.** `HealthMonitor` keeps reports across scans and discards them when the port disappears, its PID set changes or Docker reports a different container ID. Re-probing every scan rewrote the list continuously. Retain the last known container ID only when `docker ps` failed, never when it answered without that port. Discard health for ignored listeners. Skip native database protocols per row, in Docker or not, report them as non-HTTP and keep their HTTP endpoints eligible. Probe the loopback address the row is bound to, because another process can hold the same port on the other one. A connection that closes without a reply and fails HTTPS gets one scheduled retry after a minute to allow for startup, and a manual check does not use it up. Leave definite non-HTTP replies alone because every probe makes Gradle daemons log failed handshakes. Docker still needs periodic checks because its backend can outlive containers and metadata may be unavailable. Only explicit Refresh bypasses the schedule. Keep probes off the scan cycle because awaiting wedged servers made scans outlast the poll interval.
 
 **No `confirmationDialog` from the panel.** It's a separate window, so presenting it takes
 key focus and dismisses the panel underneath. Confirmations are an in-panel footer bar.
