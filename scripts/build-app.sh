@@ -68,28 +68,6 @@ strip -x "$MACOS_DIR/$EXECUTABLE_NAME"
 # look for it inside the bundle. SwiftPM links it but doesn't build app bundles.
 SPARKLE_FRAMEWORK="$(find "$ROOT/.build/artifacts" -name "Sparkle.framework" -type d -path "*macos*" -print -quit)"
 
-# Hardened runtime enforces library validation, which requires every loaded
-# framework to share the app's Team ID. Ad-hoc signatures have no Team ID, so
-# enabling it on a local build makes the app refuse to load Sparkle at all.
-#
-# A self-signed app has no Team ID either, but it keeps its permissions across builds, so
-# it needs the runtime: without it any local process can inject a library and use them.
-# Its entitlements lift library validation only, and keep Automation working.
-SIGN_FLAGS=(--force)
-APP_SIGN_FLAGS=()
-if [ "$SIGN_IDENTITY" != "-" ]; then
-  SIGN_FLAGS+=(--options runtime)
-  if [[ "$SIGN_IDENTITY" == "Developer ID"* ]]; then
-    SIGN_FLAGS+=(--timestamp)
-  else
-    APP_SIGN_FLAGS+=(--entitlements "$ROOT/Resources/SelfSigned.entitlements")
-  fi
-fi
-
-sign () {
-  codesign "${SIGN_FLAGS[@]}" "${@:2}" --sign "$SIGN_IDENTITY" "$1"
-}
-
 if [ -n "$SPARKLE_FRAMEWORK" ]; then
   cp -R "$SPARKLE_FRAMEWORK" "$FRAMEWORKS_DIR/"
   install_name_tool -add_rpath "@executable_path/../Frameworks" "$MACOS_DIR/$EXECUTABLE_NAME"
@@ -116,16 +94,6 @@ if [ -n "$SPARKLE_FRAMEWORK" ]; then
       fi
     done < <(find "$FRAMEWORKS_DIR/Sparkle.framework" -type f -perm -u+x)
   fi
-
-  # Signed innermost first: the XPC services and helpers are code in their own
-  # right, and signing the framework before them invalidates its seal.
-  SPARKLE_VERSION_DIR="$FRAMEWORKS_DIR/Sparkle.framework/Versions/B"
-  for xpc in "$SPARKLE_VERSION_DIR/XPCServices/"*.xpc; do
-    [ -e "$xpc" ] && sign "$xpc"
-  done
-  [ -e "$SPARKLE_VERSION_DIR/Updater.app" ] && sign "$SPARKLE_VERSION_DIR/Updater.app"
-  [ -e "$SPARKLE_VERSION_DIR/Autoupdate" ] && sign "$SPARKLE_VERSION_DIR/Autoupdate"
-  sign "$FRAMEWORKS_DIR/Sparkle.framework"
 else
   echo "warning: Sparkle.framework not found — the build will have no updater" >&2
 fi
@@ -241,8 +209,7 @@ if [ -f "$RESOURCES_DIR/AppIcon.icns" ] && [ -f "$RESOURCES_DIR/Assets.car" ]; t
   fi
 fi
 
-# The app signs last, once everything nested inside it is already signed.
-sign "$APP_DIR" ${APP_SIGN_FLAGS[@]+"${APP_SIGN_FLAGS[@]}"}
+SIGN_IDENTITY="$SIGN_IDENTITY" "$ROOT/scripts/sign-app.sh" "$APP_DIR"
 
 echo "Built $APP_DIR"
 echo "  version $VERSION ($BUILD_NUMBER), bundle $BUNDLE_ID, signed by ${SIGN_IDENTITY}"

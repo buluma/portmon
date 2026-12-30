@@ -58,10 +58,24 @@ jobs:
           IDENTITY_P12="$(base64 -i ci.p12)" IDENTITY_PASSWORD="$PASSWORD" \
             "$GITHUB_WORKSPACE/scripts/import-signing-identity.sh"
 
-      - name: Build app bundle
+      # The same two halves as a release, build then sign and package, with a throwaway update
+      # key too. A release runs them on separate runners.
+      - name: Build and package the way a release does
         env:
           SIGN_IDENTITY: Portmon CI
-        run: ./scripts/build-app.sh
+        run: |
+          KEYS="$(xcrun swift - <<'SWIFT'
+          import CryptoKit
+          let key = Curve25519.Signing.PrivateKey()
+          print(key.rawRepresentation.base64EncodedString(), key.publicKey.rawRepresentation.base64EncodedString())
+          SWIFT
+          )"
+          read -r PRIVATE_KEY PUBLIC_KEY <<<"$KEYS"
+          export VERSION=0.0.1 BUILD_NUMBER=1
+          SIGN_IDENTITY=- SPARKLE_PUBLIC_KEY="$PUBLIC_KEY" ./scripts/build-app.sh
+          tar -czf "$RUNNER_TEMP/app.tgz" -C dist Portmon.app
+          SPARKLE_PRIVATE_KEY="$PRIVATE_KEY" ./scripts/package-release.sh "$RUNNER_TEMP/app.tgz"
+          ls dist/portmon-0.0.1.dmg dist/portmon-0.0.1.dmg.sha256 dist/appcast.xml
 
       - name: Verify the bundle launches
         run: |
