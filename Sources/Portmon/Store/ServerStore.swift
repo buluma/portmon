@@ -396,9 +396,14 @@ final class ServerStore {
         commit(enriched)
     }
 
+    func canProbe(_ entry: ServerEntry) -> Bool {
+        healthMonitor.canProbe(entry) && !isIgnored(entry)
+    }
+
     private func applyHealth(to entries: inout [ServerEntry]) {
         for index in entries.indices {
-            entries[index].health = healthMonitor.report(for: entries[index].port)
+            let entry = entries[index]
+            entries[index].health = canProbe(entry) ? healthMonitor.report(for: entry.port) : nil
         }
     }
 

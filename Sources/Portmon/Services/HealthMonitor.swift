@@ -13,7 +13,8 @@ private struct ListenerIdentity: Equatable {
     let port: Int
     let pids: Set<Int32>
     let containerIDs: Set<String>
-    let database: Bool
+    let backendPIDs: Set<Int32>
+    let nativeDatabase: Bool
 }
 
 /// Reconcile and accept results on the store's actor so a scan cannot change
@@ -55,24 +56,39 @@ final class HealthMonitor {
     // Match the image basename exactly so postgres-exporter and redis-commander
     // remain eligible for HTTP, even with a registry, tag or digest.
     private static let databaseImages: Set<String> = [
-        "postgres", "mysql", "mariadb", "mongo", "redis", "memcached",
-        "elasticsearch", "clickhouse-server", "influxdb", "cockroach", "surrealdb"
+        "postgres", "postgresql", "postgis", "timescaledb", "pgvector", "mysql", "mariadb",
+        "percona", "mongo", "mongodb", "redis", "valkey", "memcached"
     ]
 
     private static func isDatabaseContainer(_ entry: ServerEntry) -> Bool {
-        guard let image = entry.container?.image,
-              let name = image.split(separator: "/").last?.prefix(while: { $0 != ":" && $0 != "@" })
+        guard let container = entry.container,
+              let name = container.image.split(separator: "/").last?.prefix(while: { $0 != ":" && $0 != "@" })
         else { return false }
-        return databaseImages.contains(name.lowercased())
+        // Multi-protocol images also serve HTTP. The host-side port can be remapped.
+        switch name.lowercased() {
+        case "elasticsearch": return container.containerPort == 9300
+        case "clickhouse-server": return [9000, 9440].contains(container.containerPort ?? -1)
+        case "cockroach": return container.containerPort == 26257
+        default: return databaseImages.contains(name.lowercased())
+        }
     }
 
-    /// A non-HTTP answer is final for the lifetime of the listener. Asking again
-    /// makes Gradle log failed handshakes. Docker can change what it forwards
-    /// even when container metadata is unavailable.
+    func canProbe(_ entry: ServerEntry) -> Bool {
+        if entry.container == nil, entry.command.lowercased() == "com.docker.backend",
+           listeners[entry.port]?.nativeDatabase == true { return false }
+        return Self.eligible(entry)
+    }
+
+    private static func eligible(_ entry: ServerEntry) -> Bool {
+        entry.kind != .system && entry.kind != .database && !isDatabaseContainer(entry)
+    }
+
+    /// A definite non-HTTP reply is final for a native process. Repeated handshakes
+    /// make Gradle log errors. Docker can change what it forwards under the same PID.
     static func needsHealthCheck(_ entry: ServerEntry, report: HealthReport?, now: Date, manual: Bool = false) -> Bool {
-        guard entry.kind != .system, entry.kind != .database, !isDatabaseContainer(entry) else { return false }
+        guard eligible(entry) else { return false }
         if manual { return true }
-        if report?.state == .nonHTTP, entry.kind != .docker, entry.command.lowercased() != "com.docker.backend" {
+        if report?.state == .nonHTTP, report?.retryAfterClose != true, entry.kind != .docker, entry.command.lowercased() != "com.docker.backend" {
             return false
         }
         return now.timeIntervalSince(report?.checkedAt ?? .distantPast) >= 60
@@ -91,22 +107,20 @@ final class HealthMonitor {
         for (port, rows) in grouped {
             let pids = Set(rows.flatMap(\.pids))
             let ids = Set(rows.compactMap { $0.container?.id })
+            let backendPIDs = Set(rows.filter { $0.command.lowercased() == "com.docker.backend" }.flatMap(\.pids))
             let previous = listeners[port]
-            // A failed docker ps leaves the backend listening with no metadata.
-            // Keep its last known identity until Docker confirms a replacement.
-            if let previous, previous.pids == pids, ids.isEmpty,
-               rows.contains(where: { $0.command.lowercased() == "com.docker.backend" }) {
-                current[port] = previous
-            } else {
-                current[port] = ListenerIdentity(
-                    port: port, pids: pids, containerIDs: ids,
-                    database: rows.contains(where: Self.isDatabaseContainer)
-                )
-            }
+            // A failed docker ps leaves the backend listening. A different process
+            // joining or leaving this port does not change the backend's identity.
+            let missing = ids.isEmpty && !backendPIDs.isEmpty && previous?.backendPIDs == backendPIDs
+            current[port] = ListenerIdentity(
+                port: port, pids: pids, containerIDs: missing ? previous?.containerIDs ?? [] : ids,
+                backendPIDs: backendPIDs,
+                nativeDatabase: missing ? previous?.nativeDatabase == true : rows.contains(where: Self.isDatabaseContainer)
+            )
         }
         for (port, identity) in listeners {
             let next = current[port]
-            if next?.pids != identity.pids || next?.database == true ||
+            if next?.pids != identity.pids ||
                 (!identity.containerIDs.isEmpty && next?.containerIDs != identity.containerIDs) {
                 reports[port] = nil
                 pending[port] = nil
@@ -121,8 +135,9 @@ final class HealthMonitor {
         let now = Date()
         let manual = reason == .manual
         let ports = grouped.compactMap { port, rows -> Int? in
-            let visible = rows.filter { !isIgnored($0) }
-            guard !visible.isEmpty, current[port]?.database != true else {
+            let visible = rows.filter { canProbe($0) && !isIgnored($0) }
+            guard !visible.isEmpty else {
+                reports[port] = nil
                 pending[port] = nil
                 return nil
             }
@@ -140,21 +155,18 @@ final class HealthMonitor {
         return Task { [weak self] in
             guard let self else { return }
             let check = probe ?? HealthProbe().probe
-            await withTaskGroup(of: Void.self) { group in
+            let changed = await withTaskGroup(of: Bool.self) { group in
                 for port in ports.sorted() {
                     group.addTask {
                         await self.checkPort(port, request: request, probe: check) {
-                            grouped[port]?.allSatisfy { isIgnored($0) } == true
+                            grouped[port]?.allSatisfy { !self.canProbe($0) || isIgnored($0) } == true
                         }
                     }
                 }
-            }
-
-            // Publish once per refresh. Each store commit also samples the CPU trace.
-            var changed = false
-            for port in ports where pending[port] == request {
-                pending[port] = nil
-                changed = true
+                // Publish once per refresh. Each store commit also samples the CPU trace.
+                var accepted = false
+                for await result in group where result { accepted = true }
+                return accepted
             }
             if changed && !Task.isCancelled { onChange() }
         }
@@ -165,23 +177,28 @@ final class HealthMonitor {
         request: Request,
         probe: @Sendable (Int) async -> HealthReport,
         isIgnored: @MainActor () -> Bool
-    ) async {
+    ) async -> Bool {
         while availableSlots == 0 {
             await withCheckedContinuation { waiting.append($0) }
         }
         defer {
             if !waiting.isEmpty { waiting.removeFirst().resume() }
         }
-        guard pending[port] == request, !Task.isCancelled else { return }
+        guard pending[port] == request else { return false }
+        defer { if pending[port] == request { pending[port] = nil } }
+        guard !Task.isCancelled else { return false }
         // Ignore rules can change while a port waits behind slower listeners.
         if isIgnored() {
-            pending[port] = nil
-            return
+            reports[port] = nil
+            return false
         }
         availableSlots -= 1
-        let report = await probe(port)
+        var report = await probe(port)
         availableSlots += 1
-        guard pending[port] == request, !Task.isCancelled else { return }
+        guard pending[port] == request, !Task.isCancelled else { return false }
+        // Only the first observation can earn a startup retry.
+        if reports[port] != nil { report.retryAfterClose = nil }
         reports[port] = report
+        return true
     }
 }

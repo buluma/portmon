@@ -130,6 +130,8 @@ public struct HealthReport: Codable, Sendable, Hashable {
     public var serverHeader: String?
     public var scheme: String = "http"
     public var checkedAt: Date?
+    /// A connection closed during startup can look like a non-HTTP service.
+    public var retryAfterClose: Bool?
 
     public init(state: HealthState = .unknown, statusCode: Int? = nil, latency: TimeInterval? = nil, pageTitle: String? = nil, serverHeader: String? = nil, scheme: String = "http", checkedAt: Date? = nil) {
         self.state = state

@@ -99,10 +99,17 @@ final class HealthMonitorOrderingTests: XCTestCase {
         }
         XCTAssertEqual(monitor.report(for: 3008)?.state, .healthy)
         XCTAssertEqual(publications, 0)
-        XCTAssertNil(monitor.update(entries, reason: .manual) {})
+        let before = monitor.report(for: 3008)?.checkedAt
+        let second = monitor.update(entries, reason: .manual) { publications += 1 }
+        XCTAssertNotNil(second)
+        await second?.value
+        XCTAssertNotEqual(monitor.report(for: 3008)?.checkedAt, before)
+        XCTAssertEqual(publications, 1)
+        let slowCalls = await gate.count()
+        XCTAssertEqual(slowCalls, 1)
         await gate.release()
         await first?.value
-        XCTAssertEqual(publications, 1)
+        XCTAssertEqual(publications, 2)
         XCTAssertEqual(monitor.report(for: 3000)?.state, .hung)
     }
 
@@ -199,6 +206,60 @@ final class HealthCheckScheduleTests: XCTestCase {
         await returned?.value
     }
 
+    private func dockerEntry(_ image: String, port: Int) -> ServerEntry {
+        let container = DockerContainer(
+            id: "service", name: "service", image: image, composeProject: nil, composeService: nil,
+            workingDirectory: nil, hostPort: 55418, containerPort: port
+        )
+        return ServerEntry(port: 55418, pids: [84], command: "com.docker.backend", user: "test", addresses: ["*"], container: container)
+    }
+
+    func testDatabaseHTTPAndNativePortsUseContainerMapping() {
+        for (image, port) in [("elasticsearch:8", 9200), ("clickhouse/clickhouse-server", 8123),
+                              ("influxdb", 8086), ("cockroachdb/cockroach", 8080), ("surrealdb", 8000),
+                              ("postgres-exporter", 5432)] {
+            let row = dockerEntry(image, port: port)
+            XCTAssertTrue(HealthMonitor.needsHealthCheck(row, report: nil, now: now), image)
+            XCTAssertTrue(HealthMonitor.needsHealthCheck(row, report: report(.healthy, age: 1), now: now, manual: true), image)
+        }
+        for (image, port) in [("elasticsearch:8", 9300), ("clickhouse-server", 9000), ("cockroach", 26257),
+                              ("bitnami/postgresql:16", 5432), ("bitnami/mongodb", 27017), ("postgis/postgis", 5432),
+                              ("timescale/timescaledb", 5432), ("pgvector/pgvector:pg16", 5432),
+                              ("percona", 3306), ("valkey/valkey", 6379)] {
+            let row = dockerEntry(image, port: port)
+            XCTAssertFalse(HealthMonitor.needsHealthCheck(row, report: nil, now: now), image)
+            XCTAssertFalse(HealthMonitor.needsHealthCheck(row, report: nil, now: now, manual: true), image)
+        }
+    }
+
+    func testDatabaseExclusionDoesNotSuppressSharedDevServer() async {
+        let db = dockerEntry("postgres", port: 5432)
+        let node = entry(command: "node")
+        let missing = ServerEntry(port: db.port, pids: db.pids, command: db.command, user: "test", addresses: ["*"])
+        let monitor = HealthMonitor { _ in HealthReport(state: .healthy, checkedAt: Date()) }
+        await monitor.update([db, node], reason: .poll) {}?.value
+        XCTAssertEqual(monitor.report(for: db.port)?.state, .healthy)
+        XCTAssertNil(monitor.update([db, node], reason: .poll) {})
+        let explicit = monitor.update([db, node], reason: .manual, isIgnored: { $0.container != nil }) {}
+        XCTAssertNotNil(explicit)
+        await explicit?.value
+        XCTAssertNil(monitor.update([missing, node], reason: .manual, isIgnored: { $0.command == "node" }) {})
+        XCTAssertNil(monitor.update([missing], reason: .manual) {})
+    }
+
+    func testUnignoreDoesNotRepublishCachedHungReport() async {
+        let listener = entry(command: "node")
+        let monitor = HealthMonitor { _ in HealthReport(state: .hung, checkedAt: Date()) }
+        await monitor.update([listener], reason: .poll) {}?.value
+        XCTAssertEqual(monitor.report(for: listener.port)?.state, .hung)
+        XCTAssertNil(monitor.update([listener], reason: .rescan, isIgnored: { _ in true }) {})
+        XCTAssertNil(monitor.report(for: listener.port))
+        let resumed = monitor.update([listener], reason: .rescan) {}
+        XCTAssertNotNil(resumed)
+        XCTAssertNil(monitor.report(for: listener.port))
+        await resumed?.value
+    }
+
     func testDatabaseImagesAreExcludedEvenOnManualRefresh() {
         for image in ["postgres:16", "registry:5000/library/mysql@sha256:abc", "redis:alpine", "mongo"] {
             let database = entry(command: "com.docker.backend", container: DockerContainer(
@@ -247,6 +308,24 @@ final class HealthCheckScheduleTests: XCTestCase {
         XCTAssertNotNil(replacement)
         await replacement?.value
         XCTAssertTrue(HealthMonitor.needsHealthCheck(entry(command: "com.docker.backend"), report: report(.nonHTTP, age: 60), now: now))
+    }
+
+    func testSilentCloseGetsOnlyOneRetryAfterAMinute() async {
+        let listener = entry(command: "node")
+        let monitor = HealthMonitor { _ in
+            var report = HealthReport(state: .nonHTTP, checkedAt: Date().addingTimeInterval(-61))
+            report.retryAfterClose = true
+            return report
+        }
+        var recent = report(.nonHTTP, age: 59)
+        recent.retryAfterClose = true
+        XCTAssertFalse(HealthMonitor.needsHealthCheck(listener, report: recent, now: now))
+        await monitor.update([listener], reason: .poll) {}?.value
+        let retry = monitor.update([listener], reason: .poll) {}
+        XCTAssertNotNil(retry)
+        await retry?.value
+        XCTAssertNil(monitor.update([listener], reason: .poll) {})
+        XCTAssertNotNil(monitor.report(for: listener.port))
     }
 
     func testPortWithoutAReportIsChecked() {

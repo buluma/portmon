@@ -66,8 +66,12 @@ final class HealthProbe: Sendable {
         case .closed:
             // Hung up without a byte. A TLS server that got plaintext often does exactly
             // this, so it is worth one HTTPS attempt before calling it non-HTTP.
-            return await secureAttempt(port: port, loopback: loopback, context: context)
-                ?? finished(HealthReport(state: .nonHTTP))
+            if let secure = await secureAttempt(port: port, loopback: loopback, context: context) {
+                return secure
+            }
+            var report = HealthReport(state: .nonHTTP)
+            report.retryAfterClose = true
+            return finished(report)
 
         case .reply(let data, let latency):
             if SocketExchange.looksLikeHTTP(data) {

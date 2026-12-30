@@ -20,6 +20,7 @@ struct DetailCard: View {
         VStack(alignment: .leading, spacing: Theme.Space.comfy) {
             if shouldShowPreview {
                 previewSection
+                    .task(id: entry.id) { await loadPreview() }
             }
 
             if let path = entry.displayPath {
@@ -61,9 +62,6 @@ struct DetailCard: View {
             RoundedRectangle(cornerRadius: Theme.Radius.card)
                 .fill(Theme.Colour.chipFill.opacity(0.6))
         )
-        .task(id: entry.id) {
-            await loadPreview()
-        }
     }
 
     // MARK: Preview
@@ -75,7 +73,7 @@ struct DetailCard: View {
     /// for anything that could serve HTTP keeps the card still.
     private var shouldShowPreview: Bool {
         guard store.previewsEnabled else { return false }
-        guard entry.kind != .database, entry.kind != .system else { return false }
+        guard store.canProbe(entry) else { return false }
         return entry.health?.state != .nonHTTP
     }
 
