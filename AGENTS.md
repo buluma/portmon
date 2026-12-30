@@ -277,7 +277,7 @@ slice resolves.
 
 ## Releasing
 
-Pushing a `v*` tag runs `.github/workflows/release.yml`, which builds a DMG signed with Portmon's self-signed identity, signs it for Sparkle, writes the update feed and publishes all of it as a GitHub release. **Publishing the release is what ships the update.**
+Pushing a `v*` tag runs `.github/workflows/release.yml`. One runner builds the app without any secrets. A second, fresh one signs it with Portmon's self-signed identity, makes the DMG, signs that for Sparkle, writes the update feed and publishes all of it as a GitHub release. Keep them apart: build dependencies can run any code, and the second runner holds both keys, so it runs only macOS tools and this repository's scripts. `scripts/package-release.sh` is that second half, and CI runs it with throwaway keys. **Publishing the release is what ships the update.**
 
 `scripts/release.sh` is the local path for a Developer ID build: it builds, signs, runs a pre-flight, produces a DMG, notarises, staples and writes the same feed.
 

@@ -8,8 +8,8 @@ set -euo pipefail
 #
 #   VERSION              e.g. 0.3.7
 #   BUILD_NUMBER         the CFBundleVersion the app was built with
-#   SPARKLE_PRIVATE_KEY  the exported key, for CI. Without it the key is read from the
-#                        login keychain, account "portmon".
+#   SPARKLE_PRIVATE_KEY  the exported key, for CI. Without it Sparkle's sign_update reads
+#                        the key from the login keychain, account "portmon".
 #   DOWNLOAD_URL         override only to test
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -25,11 +25,6 @@ APPCAST="$ROOT/dist/appcast.xml"
 RELEASE_URL="https://github.com/buluma/portmon/releases/tag/v$VERSION"
 DOWNLOAD_URL="${DOWNLOAD_URL:-https://github.com/buluma/portmon/releases/download/v$VERSION/$DMG_NAME}"
 
-# The path matters: Sparkle also ships an old_dsa_scripts/sign_update, which makes
-# signatures no current copy accepts.
-SIGN_UPDATE="$(find "$ROOT/.build/artifacts" -path "*/Sparkle/bin/sign_update" -type f -print -quit)"
-[ -n "$SIGN_UPDATE" ] || { echo "error: sign_update not found in Sparkle's artifacts" >&2; exit 1; }
-
 # The appcast must name the version inside the app, or Sparkle offers the same update forever.
 BUILT_NUMBER="$(plutil -extract CFBundleVersion raw "$APP_DIR/Contents/Info.plist")"
 if [ "$BUILT_NUMBER" != "$BUILD_NUMBER" ]; then
@@ -38,8 +33,12 @@ if [ "$BUILT_NUMBER" != "$BUILD_NUMBER" ]; then
 fi
 
 if [ -n "${SPARKLE_PRIVATE_KEY:-}" ]; then
-  ED_SIGNATURE="$(printf '%s' "$SPARKLE_PRIVATE_KEY" | "$SIGN_UPDATE" --ed-key-file - -p "$DMG_PATH")"
+  ED_SIGNATURE="$(SPARKLE_PRIVATE_KEY="$SPARKLE_PRIVATE_KEY" xcrun swift "$ROOT/scripts/sign-update.swift" "$DMG_PATH")"
 else
+  # The path matters: Sparkle also ships an old_dsa_scripts/sign_update, which makes
+  # signatures no current copy accepts.
+  SIGN_UPDATE="$(find "$ROOT/.build/artifacts" -path "*/Sparkle/bin/sign_update" -type f -print -quit)"
+  [ -n "$SIGN_UPDATE" ] || { echo "error: sign_update not found in Sparkle's artifacts" >&2; exit 1; }
   ED_SIGNATURE="$("$SIGN_UPDATE" --account portmon -p "$DMG_PATH")"
 fi
 
