@@ -113,16 +113,19 @@ public enum DockerScanner {
 
     // MARK: - Actions
 
+    /// Docker waits out each container's stop grace period, which its owner can lengthen,
+    /// before it answers. The usual limit reported a failure while the container was still
+    /// shutting down.
+    private static let stopTimeout: TimeInterval = 60
+
     public static func stop(containerIDs: [String]) -> Bool {
         guard let docker = executablePath(), !containerIDs.isEmpty else { return false }
-        return run(docker, ["stop"] + containerIDs) != nil
+        return run(docker, ["stop"] + containerIDs, timeout: stopTimeout) != nil
     }
 
-    /// Docker waits out the container's stop grace period, which its owner can lengthen, and
-    /// only then starts it again. The usual limit could report a failure for a slow restart.
     public static func restart(containerIDs: [String]) -> Bool {
         guard let docker = executablePath(), !containerIDs.isEmpty else { return false }
-        return run(docker, ["restart"] + containerIDs, timeout: 60) != nil
+        return run(docker, ["restart"] + containerIDs, timeout: stopTimeout) != nil
     }
 
     // MARK: - Process
