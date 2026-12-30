@@ -138,7 +138,8 @@ This app reads your processes, so you should be suspicious of it. Everything bel
 checkable.
 
 **Nothing leaves your Mac.** No analytics, no telemetry, no accounts. The only network
-requests are to your own localhost ports, and to Cloudflare if you explicitly share one.
+requests are to your own localhost ports, to GitHub to check for updates, and to Cloudflare if you
+explicitly share one.
 
 **Ad-hoc signed by GitHub Actions.** This lets macOS verify the bundle structure, but it is not
 Apple Developer ID signing or notarization. Version tags (`v*`) automatically produce a DMG and

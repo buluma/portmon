@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Builds, signs, notarizes and staples a release DMG, then updates the appcast.
+# Builds, signs, notarizes and staples a release DMG, then writes its update feed.
 #
 # Everything identity-related comes from the environment, because the app is signed
 # by a different account than the one it's developed on:
 #
 #   SIGN_IDENTITY      "Developer ID Application: Name (TEAMID)"
 #   NOTARY_PROFILE     name of a stored notarytool profile (see below)
-#   SPARKLE_FEED_URL   defaults to the appcast in this repo; override only to test
+#   SPARKLE_FEED_URL   defaults to the latest GitHub release; override only to test
 #   SPARKLE_PUBLIC_KEY the EdDSA public key printed by Sparkle's generate_keys
 #   VERSION            e.g. 0.3.0
 #   BUILD_NUMBER       monotonic integer
@@ -94,28 +94,8 @@ else
 fi
 
 echo "==> Signing the update for Sparkle"
-SIGN_UPDATE="$(find "$ROOT/.build/artifacts" -name "sign_update" -type f -print -quit)"
-
-ED_SIGNATURE="PASTE_SIGNATURE"
-
-if [ -n "$SIGN_UPDATE" ]; then
-  # Reads the private key from the keychain — it is never written to the repo.
-  # It prints the whole attribute pair; pull just the signature out so the item
-  # below is complete. Hand-copying it is how you ship an update that every
-  # installed copy then refuses, having verified it against the wrong bytes.
-  if SIGN_OUTPUT="$("$SIGN_UPDATE" "$DMG_PATH" 2>&1)"; then
-    ED_SIGNATURE="$(printf '%s' "$SIGN_OUTPUT" | sed -n 's/.*sparkle:edSignature="\([^"]*\)".*/\1/p')"
-    [ -n "$ED_SIGNATURE" ] || {
-      ED_SIGNATURE="PASTE_SIGNATURE"
-      echo "warning: could not parse a signature out of: $SIGN_OUTPUT" >&2
-    }
-  else
-    echo "warning: sign_update failed: $SIGN_OUTPUT" >&2
-    echo "         generate keys once with Sparkle's generate_keys." >&2
-  fi
-else
-  echo "warning: sign_update not found in Sparkle's artifacts" >&2
-fi
+VERSION="$VERSION" BUILD_NUMBER="$BUILD_NUMBER" APP_NAME="$APP_NAME" \
+  EXECUTABLE_NAME="$EXECUTABLE_NAME" ./scripts/sign-update.sh
 
 SIZE="$(stat -f%z "$DMG_PATH")"
 
@@ -133,18 +113,10 @@ Put this in the GitHub release notes, where the README points people to find it:
   shasum -a 256 $DMG_NAME
   $SHA256
 
-Add an <item> to appcast.xml, then commit it — that file IS the update feed:
+Upload both files to the GitHub release. dist/appcast.xml is the update feed, so the
+release must include it or nobody is offered the update:
 
-  <item>
-    <title>$VERSION</title>
-    <sparkle:version>$BUILD_NUMBER</sparkle:version>
-    <sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>
-    <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
-    <enclosure
-      url="https://github.com/buluma/portmon/releases/download/v$VERSION/$DMG_NAME"
-      length="$SIZE"
-      type="application/octet-stream"
-      sparkle:edSignature="$ED_SIGNATURE" />
-  </item>
+  $DMG_PATH
+  $DIST/appcast.xml
 
 SUMMARY
