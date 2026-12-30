@@ -85,9 +85,6 @@ if [ "$SIGN_IDENTITY" != "-" ]; then
     APP_SIGN_FLAGS+=(--entitlements "$ROOT/Resources/SelfSigned.entitlements")
   fi
 fi
-if [ -n "${SIGN_KEYCHAIN:-}" ]; then
-  SIGN_FLAGS+=(--keychain "$SIGN_KEYCHAIN")
-fi
 
 sign () {
   codesign "${SIGN_FLAGS[@]}" "${@:2}" --sign "$SIGN_IDENTITY" "$1"

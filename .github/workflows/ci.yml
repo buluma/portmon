@@ -42,7 +42,25 @@ jobs:
 
       # Proves the bundle still assembles and that Sparkle embeds and loads —
       # library validation problems only surface at launch, not at build time.
+      #
+      # Signed the way a release is, with an identity that only lives for this run.
+      - name: Create a throwaway signing identity
+        run: |
+          cd "$RUNNER_TEMP"
+          PASSWORD="$(openssl rand -hex 24)"
+          /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 2 -sha256 -subj "/CN=Portmon CI" \
+            -addext "basicConstraints=critical,CA:FALSE" \
+            -addext "keyUsage=critical,digitalSignature" \
+            -addext "extendedKeyUsage=critical,codeSigning" \
+            -keyout ci-key.pem -out ci-cert.pem
+          /usr/bin/openssl pkcs12 -export -inkey ci-key.pem -in ci-cert.pem -name "Portmon CI" \
+            -out ci.p12 -passout "pass:$PASSWORD"
+          IDENTITY_P12="$(base64 -i ci.p12)" IDENTITY_PASSWORD="$PASSWORD" \
+            "$GITHUB_WORKSPACE/scripts/import-signing-identity.sh"
+
       - name: Build app bundle
+        env:
+          SIGN_IDENTITY: Portmon CI
         run: ./scripts/build-app.sh
 
       - name: Verify the bundle launches
@@ -58,7 +76,11 @@ jobs:
           fi
 
       - name: Verify signature
-        run: codesign --verify --deep --strict --verbose=1 "dist/Portmon.app"
+        run: |
+          codesign --verify --deep --strict --verbose=1 "dist/Portmon.app"
+          codesign -d --verbose=2 "dist/Portmon.app" 2>&1 | tee signature.txt
+          grep -q "^Authority=Portmon CI$" signature.txt
+          grep -q "flags=.*runtime" signature.txt
 
       - name: Scan detection without the UI
         run: swift run portmon --list | head -20
