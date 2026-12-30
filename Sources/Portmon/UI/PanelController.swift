@@ -575,7 +575,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     @objc private func refresh() {
-        store.refresh(force: true)
+        store.refresh(.manual)
     }
 
     @objc private func openSettings() {

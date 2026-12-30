@@ -17,10 +17,7 @@ import Foundation
 ///
 /// `URLSession` collapses most of those into one opaque `URLError`, so a failed request
 /// is followed by a raw-socket exchange that looks at the bytes on the wire.
-actor HealthProbe {
-    /// How long a report stays good enough to hand back without re-probing.
-    private let ttl: TimeInterval
-
+enum HealthProbe {
     /// Probes in flight at once. Enough to keep a full port list quick, low enough that
     /// a machine full of hung servers doesn't open thirty sockets at a time.
     private static let maxInFlight = 8
@@ -29,53 +26,18 @@ actor HealthProbe {
     /// holding a probe open for the whole resource timeout.
     private static let maxBodyBytes = 64 * 1024
 
-    private struct CacheEntry {
-        let report: HealthReport
-        let storedAt: Date
-    }
-
-    private var cache: [Int: CacheEntry] = [:]
-    private var versions: [Int: UInt64] = [:]
-    private var epoch: UInt64 = 0
-    private let probeOverride: (@Sendable (Int) async -> HealthReport)?
-
-    init(ttl: TimeInterval = 10, probe: (@Sendable (Int) async -> HealthReport)? = nil) {
-        self.ttl = ttl
-        self.probeOverride = probe
-    }
-
-    // MARK: - Entry points
-
     /// Probes many ports concurrently. Never throws; a failure is a `HealthReport` state.
-    func probe(ports: [Int], timeout: TimeInterval = 1.5) async -> [Int: HealthReport] {
-        let now = Date()
-        var results: [Int: HealthReport] = [:]
-        var pending: [Int] = []
-
-        for port in Set(ports) {
-            if let cached = cache[port], now.timeIntervalSince(cached.storedAt) < ttl {
-                results[port] = cached.report
-            } else {
-                pending.append(port)
-            }
-        }
-
-        guard !pending.isEmpty else { return results }
-        pending.sort()
-        let pendingVersions = Dictionary(uniqueKeysWithValues: pending.map { ($0, versions[$0, default: 0]) })
-        let pendingEpoch = epoch
-        let probeOverride = self.probeOverride
-
+    static func probe(ports: [Int], timeout: TimeInterval = 1.5) async -> [Int: HealthReport] {
+        let pending = Set(ports).sorted()
         let context = Context(timeout: timeout)
         defer { context.invalidate() }
 
-        let probed = await withTaskGroup(of: (Int, HealthReport).self) { group in
+        return await withTaskGroup(of: (Int, HealthReport).self) { group in
             var iterator = pending.makeIterator()
             var started = 0
 
             while started < Self.maxInFlight, let port = iterator.next() {
                 group.addTask {
-                    if let probeOverride { return (port, await probeOverride(port)) }
                     return (port, await Self.probe(port: port, context: context))
                 }
                 started += 1
@@ -88,7 +50,6 @@ actor HealthProbe {
 
                 if let next = iterator.next() {
                     group.addTask {
-                        if let probeOverride { return (next, await probeOverride(next)) }
                         return (next, await Self.probe(port: next, context: context))
                     }
                 }
@@ -96,29 +57,6 @@ actor HealthProbe {
 
             return collected
         }
-
-        let storedAt = Date()
-
-        for (port, report) in probed {
-            if epoch == pendingEpoch && versions[port, default: 0] == pendingVersions[port] {
-                cache[port] = CacheEntry(report: report, storedAt: storedAt)
-            }
-            results[port] = report
-        }
-
-        return results
-    }
-
-    /// Drops the cached report for one port so the next probe hits the wire.
-    /// Call this after a restart or a kill.
-    func invalidate(port: Int) {
-        versions[port, default: 0] &+= 1
-        cache.removeValue(forKey: port)
-    }
-
-    func invalidateAll() {
-        epoch &+= 1
-        cache.removeAll()
     }
 
     // MARK: - One port

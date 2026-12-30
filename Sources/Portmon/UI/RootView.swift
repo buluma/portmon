@@ -137,7 +137,7 @@ struct RootView: View {
 
             Toggle("Show system ports", isOn: $store.showAllProcesses)
 
-            Button("Refresh") { store.refresh(force: true) }
+            Button("Refresh") { store.refresh(.manual) }
                 .keyboardShortcut("r")
 
             Divider()

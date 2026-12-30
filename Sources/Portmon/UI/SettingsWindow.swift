@@ -524,7 +524,7 @@ private struct IgnoreSettings: View {
         }
 
         newRule = ""
-        store.refresh(force: true)
+        store.refresh(.rescan)
     }
 
     private func remove(_ value: String, from kind: RuleKind) {
@@ -547,6 +547,6 @@ private struct IgnoreSettings: View {
             targets = current.sorted()
         }
 
-        store.refresh(force: true)
+        store.refresh(.rescan)
     }
 }
